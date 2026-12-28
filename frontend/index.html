@@ -1,1 +1,92 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>MinGRU Native Rust</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+    }
+    .card {
+      max-width: 640px;
+      margin: 24px auto;
+      padding: 20px;
+      background: #1e293b;
+      border-radius: 14px;
+      border: 1px solid #334155;
+    }
+    h1 { font-size: 20px; margin: 0 0 12px; color: #38bdf8; }
+    p { font-size: 14px; color: #cbd5e1; line-height: 1.5; }
+    input {
+      width: 100%;
+      padding: 12px;
+      margin: 12px 0;
+      border-radius: 8px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 16px;
+    }
+    button {
+      width: 100%;
+      padding: 14px;
+      border: none;
+      border-radius: 8px;
+      background: #0284c7;
+      color: white;
+      font-size: 16px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:active { background: #0369a1; }
+    pre {
+      margin-top: 16px;
+      padding: 12px;
+      background: #020617;
+      border-radius: 8px;
+      border: 1px solid #1e293b;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 13px;
+      color: #4ade80;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>MinGRU LM — Тест ядра Tauri 2.0 + Rust</h1>
+    <p>Проверка связи WebView с многопоточным Rust (Rayon) и экранной клавиатуры на Honor Pad 10.</p>
+    <input id="promptInput" type="text" placeholder="Нажмите сюда для проверки клавиатуры..." value="Привет, Snapdragon!" />
+    <button id="testBtn">Запустить тест Rust + Rayon</button>
+    <pre id="output">Ожидание запуска теста...</pre>
+  </div>
 
+  <script>
+    const output = document.getElementById('output');
+    const input = document.getElementById('promptInput');
+    const btn = document.getElementById('testBtn');
+
+    btn.addEventListener('click', async () => {
+      output.textContent = 'Выполняется вызов Rust...';
+      try {
+        if (!window.__TAURI__ || !window.__TAURI__.core) {
+          throw new Error('Объект window.__TAURI__.core не найден');
+        }
+        const res = await window.__TAURI__.core.invoke('test_engine', {
+          text: input.value
+        });
+        output.textContent = res;
+      } catch (err) {
+        output.style.color = '#f87171';
+        output.textContent = 'Ошибка: ' + String(err);
+      }
+    });
+  </script>
+</body>
+</html>
