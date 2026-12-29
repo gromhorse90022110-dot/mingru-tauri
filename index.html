@@ -693,11 +693,24 @@ for(const it of arr){if(!it)continue;const q=String(it.q??'').trim(),a=String(it
 if(q&&a){state.dataset.push({q,a});n++;}}
 saveDS();renderDS();log('Импортировано пар: '+n,'ok');}catch(err){log('Ошибка импорта: '+err.message,'err');}};
 r.readAsText(f);e.target.value='';});
+let _toastTimer=null;
+function showToast(text,isErr=false){
+let el=document.getElementById('appToast');
+if(!el){el=document.createElement('div');el.id='appToast';
+el.style.cssText='position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:9999;padding:12px 18px;border-radius:12px;font-size:14px;font-weight:600;max-width:90vw;word-break:break-word;box-shadow:0 8px 24px rgba(0,0,0,.45);transition:opacity .25s;pointer-events:none;text-align:center;';
+document.body.appendChild(el);}
+el.style.background=isErr?'#3b1219':'#0f291e';
+el.style.color=isErr?'#fda4af':'#86efac';
+el.style.border=isErr?'1px solid #f43f5e':'1px solid #22c55e';
+el.textContent=text;el.style.opacity='1';
+clearTimeout(_toastTimer);_toastTimer=setTimeout(()=>{el.style.opacity='0';},4000);}
+
 async function downloadBlob(content,name,type,isBase64=false){
+
 if(window.__TAURI__&&window.__TAURI__.core){
 try{const savedPath=await invoke('save_file',{filename:name,content:String(content),isBase64:!!isBase64});
-log('Файл сохранён: '+savedPath,'ok');return savedPath;}
-catch(e){log('Ошибка сохранения через Rust: '+errText(e),'warn');}}
+log('Файл сохранён: '+savedPath,'ok');showToast('✅ Сохранено: '+savedPath);return savedPath;}
+catch(e){const msg=errText(e);log('Ошибка сохранения через Rust: '+msg,'warn');showToast('⚠️ Ошибка сохранения: '+msg,true);}}
 const blob=new Blob([content],{type}),a=document.createElement('a');
 a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();a.remove();
 setTimeout(()=>URL.revokeObjectURL(a.href),2000);}
