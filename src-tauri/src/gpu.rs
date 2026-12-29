@@ -1,8 +1,9 @@
 //! Нативный Vulkan compute-бэкенд обучения TransformerLM (wgpu 31).
-//!
+//! 
 //! Все веса, градиенты, момент Lion и EMA живут в GPU-буферах.
-//! Все шейдеры работают в F32 (SHADER_F16 не требуется); GEMM использует
-//! тайл 32×32×16 под мобильные GPU (Adreno 7xx).
+//! Буферы и накопление в F32 (SHADER_F16 не требуется). GEMM использует тайл
+//! 32×32×16 под мобильные GPU (Adreno 7xx); входы тайла сжимаются в f16
+//! через pack2x16float, градиентный операнд предварительно масштабируется.
 
 use crate::model::{Batch, TransformerLM};
 use bytemuck::{Pod, Zeroable};
@@ -25,6 +26,18 @@ const NO_DECAY: [&str; 7] = ["ln1w", "ln2w", "lnfw", "bz", "b1", "b2", "tokEmb"]
 const LION_B1: f32 = 0.9;
 const LION_B2: f32 = 0.99;
 const PARTS: u32 = 256;
+
+// Флаги GEMM (u.e).
+const ACC: u32 = 1; // C += результат
+const BIAS: u32 = 2; // + Bias[n]
+const RELU2_OUT: u32 = 4; // ReLU² перед записью
+const RELU2_GRAD: u32 = 8; // × производная ReLU², Bias = выход ReLU²
+
+// Множители (A, B) при упаковке в f16. Градиенты малы и без масштаба
+// попали бы в субнормальную область f16; 1024 даёт диапазон примерно ±64.
+const PLAIN: (f32, f32) = (1.0, 1.0);
+const GRAD_A: (f32, f32) = (1024.0, 1.0);
+const GRAD_B: (f32, f32) = (1.0, 1024.0);
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Default)]
@@ -75,15 +88,26 @@ const SCATTER: &str = r#"
 }
 "#;
 
-// C[a×b] = A·B (+C при e=1); c = K; шаги: A(f,g), B(h,d).
+// C[a×b] = A·B; c = K; шаги: A(f,g), B(h,d); x, y — масштабы A и B.
+// e: 1 — прибавить C, 2 — прибавить Bias[n], 4 — ReLU²,
+//    8 — умножить на 2·sqrt(Bias[m,n]) (градиент ReLU² по его выходу).
 // Тайл 32×32×16: 64 потока по 8 элементов грузят A (32 строки × 16 K)
 // и B (16 K × 32 столбца), затем каждый поток считает блок 4×4 выхода.
 const GEMM: &str = r#"
 @group(0) @binding(1) var<storage, read> A: array<f32>;
 @group(0) @binding(2) var<storage, read> B: array<f32>;
 @group(0) @binding(3) var<storage, read_write> C: array<f32>;
-var<workgroup> tileA: array<vec4<f32>, 128>; // [32 строки][4 × vec4 по k]
-var<workgroup> tileB: array<vec4<f32>, 128>; // [16 k][8 × vec4 по столбцам]
+@group(0) @binding(4) var<storage, read> Bias: array<f32>;
+var<workgroup> tileA: array<vec2<u32>, 128>; // [32 строки][4 × 4 значения f16 по k]
+var<workgroup> tileB: array<vec2<u32>, 128>; // [16 k][8 × 4 значения f16 по столбцам]
+// Ограничение нужно, чтобы pack2x16float не получал значений вне диапазона f16.
+fn pack4(v: vec4<f32>, s: f32) -> vec2<u32> {
+  let c = clamp(v * s, vec4<f32>(-65504.0), vec4<f32>(65504.0));
+  return vec2<u32>(pack2x16float(c.xy), pack2x16float(c.zw));
+}
+fn unpack4(p: vec2<u32>) -> vec4<f32> {
+  return vec4<f32>(unpack2x16float(p.x), unpack2x16float(p.y));
+}
 @compute @workgroup_size(8, 8) fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
@@ -98,45 +122,52 @@ var<workgroup> tileB: array<vec4<f32>, 128>; // [16 k][8 × vec4 по столб
   var acc3 = vec4<f32>(0.0);
   for (var k0 = 0u; k0 < K; k0 = k0 + 16u) {
     workgroupBarrier();
-    for (var s = 0u; s < 8u; s = s + 1u) {
-      let e = li * 8u + s;
+    for (var s = 0u; s < 2u; s = s + 1u) {
+      let slot = li * 2u + s;
+      let e = slot * 4u;
       // A хранится как [строка 0..32][k 0..16]
-      let am = e >> 4u; let ak = e & 15u;
-      var a = 0.0;
-      if (m0 + am < M && k0 + ak < K) { a = A[(m0 + am) * u.f + (k0 + ak) * u.g]; }
-      tileA[e >> 2u][e & 3u] = a;
+      let am = m0 + (e >> 4u); let ak = k0 + (e & 15u);
       // B хранится как [k 0..16][столбец 0..32]
-      let bk = e >> 5u; let bn = e & 31u;
-      var b = 0.0;
-      if (k0 + bk < K && n0 + bn < N) { b = B[(k0 + bk) * u.h + (n0 + bn) * u.d]; }
-      tileB[e >> 2u][e & 3u] = b;
+      let bk = k0 + (e >> 5u); let bn = n0 + (e & 31u);
+      var a = vec4<f32>(0.0);
+      var b = vec4<f32>(0.0);
+      for (var j = 0u; j < 4u; j = j + 1u) {
+        if (am < M && ak + j < K) { a[j] = A[am * u.f + (ak + j) * u.g]; }
+        if (bk < K && bn + j < N) { b[j] = B[bk * u.h + (bn + j) * u.d]; }
+      }
+      tileA[slot] = pack4(a, u.x);
+      tileB[slot] = pack4(b, u.y);
     }
     workgroupBarrier();
     for (var k = 0u; k < 16u; k = k + 4u) {
       let bt = k * 8u + lid.x;
-      let b0 = tileB[bt];
-      let b1 = tileB[bt + 8u];
-      let b2 = tileB[bt + 16u];
-      let b3 = tileB[bt + 24u];
+      let b0 = unpack4(tileB[bt]);
+      let b1 = unpack4(tileB[bt + 8u]);
+      let b2 = unpack4(tileB[bt + 16u]);
+      let b3 = unpack4(tileB[bt + 24u]);
       let at = lid.y * 16u + (k >> 2u);
-      let a0 = tileA[at];
-      let a1 = tileA[at + 4u];
-      let a2 = tileA[at + 8u];
-      let a3 = tileA[at + 12u];
+      let a0 = unpack4(tileA[at]);
+      let a1 = unpack4(tileA[at + 4u]);
+      let a2 = unpack4(tileA[at + 8u]);
+      let a3 = unpack4(tileA[at + 12u]);
       acc0 += b0 * a0.x + b1 * a0.y + b2 * a0.z + b3 * a0.w;
       acc1 += b0 * a1.x + b1 * a1.y + b2 * a1.z + b3 * a1.w;
       acc2 += b0 * a2.x + b1 * a2.y + b2 * a2.z + b3 * a2.w;
       acc3 += b0 * a3.x + b1 * a3.y + b2 * a3.z + b3 * a3.w;
     }
   }
+  let inv = 1.0 / (u.x * u.y);
   var acc = array<vec4<f32>, 4>(acc0, acc1, acc2, acc3);
   for (var i = 0u; i < 4u; i = i + 1u) {
     for (var j = 0u; j < 4u; j = j + 1u) {
       let m = m0 + row + i; let n = n0 + col + j;
       if (m < M && n < N) {
         let at = m * N + n;
-        var v = acc[i][j];
-        if (u.e == 1u) { v += C[at]; }
+        var v = acc[i][j] * inv;
+        if ((u.e & 1u) != 0u) { v += C[at]; }
+        if ((u.e & 2u) != 0u) { v += Bias[n]; }
+        if ((u.e & 4u) != 0u) { let r = max(v, 0.0); v = r * r; }
+        if ((u.e & 8u) != 0u) { v *= 2.0 * sqrt(Bias[at]); }
         C[at] = v;
       }
     }
@@ -259,16 +290,6 @@ var<workgroup> sh: array<f32, 64>;
 }
 "#;
 
-// O[i] += B[i % b]; a = длина
-const ADD_BIAS: &str = r#"
-@group(0) @binding(1) var<storage, read> B: array<f32>;
-@group(0) @binding(2) var<storage, read_write> O: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-  let i = g.x + g.y * nw.x * 64u; if (i >= u.a) { return; }
-  O[i] += B[i % u.b];
-}
-"#;
-
 // a = B·d, b = d
 const GRU_FWD: &str = r#"
 @group(0) @binding(1) var<storage, read> G: array<f32>;
@@ -344,25 +365,6 @@ const MUL: &str = r#"
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
   let i = g.x + g.y * nw.x * 64u; if (i >= u.a) { return; }
   O[i] = A[i] * B[i];
-}
-"#;
-
-const RELU2: &str = r#"
-@group(0) @binding(1) var<storage, read> Z: array<f32>;
-@group(0) @binding(2) var<storage, read_write> O: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-  let i = g.x + g.y * nw.x * 64u; if (i >= u.a) { return; }
-  let r = max(Z[i], 0.0);
-  O[i] = r * r;
-}
-"#;
-
-const RELU2_BWD: &str = r#"
-@group(0) @binding(1) var<storage, read> Z: array<f32>;
-@group(0) @binding(2) var<storage, read_write> O: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-  let i = g.x + g.y * nw.x * 64u; if (i >= u.a) { return; }
-  O[i] *= 2.0 * max(Z[i], 0.0);
 }
 "#;
 
@@ -513,46 +515,44 @@ const FINALIZE: &str = r#"
 }
 "#;
 
-// a = длина, x = lr, y = decay, z = beta1, w = beta2
-const LION: &str = r#"
+// Lion + EMA одним проходом. a = длина, x = lr, y = decay, z = beta1,
+// w = beta2, f = биты (1 - ema_decay); e: 1 — Lion, 2 — EMA.
+// Отклонённый (не-finite) элемент не попадает и в EMA.
+const LION_EMA: &str = r#"
 @group(0) @binding(1) var<storage, read> G: array<f32>;
 @group(0) @binding(2) var<storage, read> SC: array<f32>;
 @group(0) @binding(3) var<storage, read_write> P: array<f32>;
 @group(0) @binding(4) var<storage, read_write> M: array<f32>;
 @group(0) @binding(5) var<storage, read_write> REJ: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> E: array<f32>;
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
   let i = g.x + g.y * nw.x * 64u; if (i >= u.a) { return; }
   if (SC[2] < 0.5) { return; }
-  let gr = G[i] * SC[0];
-  let m = M[i];
-  let s = u.z * m + (1.0 - u.z) * gr;
-  M[i] = u.w * m + (1.0 - u.w) * gr;
-  let p = P[i];
-  let nv = p - u.x * (sign(s) + u.y * p);
-  if (fin(nv)) { P[i] = nv; } else { atomicAdd(&REJ[0], 1u); }
-}
-"#;
-
-// a = длина, x = 1 - decay
-const EMA: &str = r#"
-@group(0) @binding(1) var<storage, read> P: array<f32>;
-@group(0) @binding(2) var<storage, read> SC: array<f32>;
-@group(0) @binding(3) var<storage, read> REJ: array<u32>;
-@group(0) @binding(4) var<storage, read_write> E: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-  let i = g.x + g.y * nw.x * 64u; if (i >= u.a) { return; }
-  if (SC[2] < 0.5 || REJ[0] != 0u) { return; }
-  E[i] += u.x * (P[i] - E[i]);
+  var p = P[i];
+  if ((u.e & 1u) != 0u) {
+    let gr = G[i] * SC[0];
+    let m = M[i];
+    let s = u.z * m + (1.0 - u.z) * gr;
+    M[i] = u.w * m + (1.0 - u.w) * gr;
+    let nv = p - u.x * (sign(s) + u.y * p);
+    if (!fin(nv)) { atomicAdd(&REJ[0], 1u); return; }
+    p = nv;
+    P[i] = nv;
+  }
+  if ((u.e & 2u) != 0u) {
+    let old = E[i];
+    E[i] = old + bitcast<f32>(u.f) * (p - old);
+  }
 }
 "#;
 
 const SHADERS: &[(&str, &str)] = &[
     ("gather", GATHER), ("scatter", SCATTER), ("gemm", GEMM), ("ln_fwd", LN_FWD), ("ln_bwd", LN_BWD),
-    ("ln_gw", LN_GW), ("col_sum", COL_SUM), ("add_bias", ADD_BIAS), ("gru_fwd", GRU_FWD),
-    ("gru_bwd", GRU_BWD), ("drop_res", DROP_RES), ("mul", MUL), ("relu2", RELU2),
-    ("relu2_bwd", RELU2_BWD), ("loss", LOSS), ("loss_sum", LOSS_SUM), ("scale", SCALE),
+    ("ln_gw", LN_GW), ("col_sum", COL_SUM), ("gru_fwd", GRU_FWD),
+    ("gru_bwd", GRU_BWD), ("drop_res", DROP_RES), ("mul", MUL),
+    ("loss", LOSS), ("loss_sum", LOSS_SUM), ("scale", SCALE),
     ("emb_add", EMB_ADD), ("sumsq", SUMSQ), ("sq_add", SQ_ADD), ("finalize", FINALIZE),
-    ("lion", LION), ("ema", EMA),
+    ("lion_ema", LION_EMA),
 ];
 
 // ───────────────────────────── Устройство ─────────────────────────────
@@ -562,7 +562,7 @@ struct Gpu {
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
     error: Arc<Mutex<Option<String>>>,
-    /// Есть ли у адаптера SHADER_F16 (только для диагностики, GEMM всегда F32).
+    /// Есть ли у адаптера SHADER_F16 (только для диагностики, шейдеры его не используют).
     has_f16: bool,
 }
 
@@ -611,7 +611,7 @@ fn open_gpu() -> Result<Gpu, String> {
 pub fn probe_gpu() -> Result<String, String> {
     let gpu = open_gpu()?;
     let f16 = if gpu.has_f16 { "есть" } else { "нет" };
-    Ok(format!("{} ({:?}, GEMM F32 32x32x16, SHADER_F16: {f16})", gpu.info.name, gpu.info.backend))
+    Ok(format!("{} ({:?}, GEMM 32x32x16, тайлы f16, SHADER_F16: {f16})", gpu.info.name, gpu.info.backend))
 }
 
 const STORAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
@@ -915,7 +915,6 @@ struct LayerBufs {
     xa: wgpu::Buffer,
     r2: wgpu::Buffer,
     ln2o: wgpu::Buffer,
-    z: wgpu::Buffer,
     a: wgpu::Buffer,
     m2: wgpu::Buffer,
 }
@@ -956,7 +955,6 @@ impl Workspace {
                 xa: rd(),
                 r2: gpu.buf(rows),
                 ln2o: rd(),
-                z: gpu.buf(rows * ff),
                 a: gpu.buf(rows * ff),
                 m2: rd(),
             })
@@ -1049,7 +1047,8 @@ impl Progress {
         }
         let rejected = out[4] > 0;
         self.opt_t += 1;
-        if !rejected && ema {
+        // EMA отклоняет элементы поштучно, поэтому шаг учитывается и при rejected.
+        if ema {
             self.ema_t += 1;
         }
         Ok(Some((f32::from_bits(out[3]), norm, rejected)))
@@ -1273,7 +1272,7 @@ impl GpuTrainer {
         Ok(Some(Micro { slot, rows: ids.len(), seqs: seq.len(), masked: m_row.len() }))
     }
 
-    /// C[m×n] = A·B (+C); a_step и b_step — шаги по (строке, столбцу).
+    /// C[m×n] = A·B с постобработкой по `flags`; a_step и b_step — шаги по (строке, столбцу).
     #[allow(clippy::too_many_arguments)]
     fn gemm<'a>(
         &self,
@@ -1284,21 +1283,26 @@ impl GpuTrainer {
         b: &'a wgpu::Buffer,
         b_step: (usize, usize),
         c: &'a wgpu::Buffer,
-        acc: bool,
+        flags: u32,
+        aux: Option<&'a wgpu::Buffer>,
+        scale: (f32, f32),
     ) {
         let u = U {
             a: m as u32,
             b: n as u32,
             c: k as u32,
             d: b_step.1 as u32,
-            e: acc as u32,
+            e: flags,
             f: a_step.0 as u32,
             g: a_step.1 as u32,
             h: b_step.0 as u32,
+            x: scale.0,
+            y: scale.1,
             ..Default::default()
         };
         let groups = (n.div_ceil(self.gemm_tile) as u32, m.div_ceil(self.gemm_tile) as u32);
-        rec.run("gemm", u, &[a, b, c], groups);
+        // Неиспользуемый четвёртый binding закрывается буфером A (только чтение).
+        rec.run("gemm", u, &[a, b, c, aux.unwrap_or(a)], groups);
     }
 
     /// Forward + loss + backward одного микро-батча; градиенты накапливаются.
@@ -1330,18 +1334,17 @@ impl GpuTrainer {
             let id = self.idx[l];
             let (x, out) = (&ws.x[l], &ws.x[l + 1]);
             run!("ln_fwd", uab(r, d), &[x, &t[id[LN1W]].p, &s.r1, &s.ln1o], rows_groups);
-            self.gemm(rec, (r, d, d), &s.ln1o, (d, 1), &t[id[WZ]].p, (d, 1), &s.g, false);
-            self.gemm(rec, (r, d, d), &s.ln1o, (d, 1), &t[id[WH]].p, (d, 1), &s.ht, false);
+            self.gemm(rec, (r, d, d), &s.ln1o, (d, 1), &t[id[WZ]].p, (d, 1), &s.g, 0, None, PLAIN);
+            self.gemm(rec, (r, d, d), &s.ln1o, (d, 1), &t[id[WH]].p, (d, 1), &s.ht, 0, None, PLAIN);
             run!("gru_fwd", uab(mb.seqs * d, d), &[&s.g, &s.ht, &t[id[BZ]].p, &bufs.seq, &s.h], linear(mb.seqs * d));
             let u = U { a: (r * d) as u32, b: seed, c: 2 * l as u32, x: drop_p, ..Default::default() };
             run!("drop_res", u, &[x, &s.h, &s.m1, &s.xa], linear(r * d));
 
             run!("ln_fwd", uab(r, d), &[&s.xa, &t[id[LN2W]].p, &s.r2, &s.ln2o], rows_groups);
-            self.gemm(rec, (r, d, ff), &s.ln2o, (d, 1), &t[id[W1]].p, (ff, 1), &s.z, false);
-            run!("add_bias", uab(r * ff, ff), &[&t[id[B1]].p, &s.z], linear(r * ff));
-            run!("relu2", ua(r * ff), &[&s.z, &s.a], linear(r * ff));
-            self.gemm(rec, (r, ff, d), &s.a, (ff, 1), &t[id[W2]].p, (d, 1), &ws.y, false);
-            run!("add_bias", uab(r * d, d), &[&t[id[B2]].p, &ws.y], linear(r * d));
+            let b1 = Some(&t[id[B1]].p);
+            self.gemm(rec, (r, d, ff), &s.ln2o, (d, 1), &t[id[W1]].p, (ff, 1), &s.a, BIAS | RELU2_OUT, b1, PLAIN);
+            let b2 = Some(&t[id[B2]].p);
+            self.gemm(rec, (r, ff, d), &s.a, (ff, 1), &t[id[W2]].p, (d, 1), &ws.y, BIAS, b2, PLAIN);
             let u = U { a: (r * d) as u32, b: seed, c: 2 * l as u32 + 1, x: drop_p, ..Default::default() };
             run!("drop_res", u, &[&s.xa, &ws.y, &s.m2, out], linear(r * d));
         }
@@ -1350,7 +1353,7 @@ impl GpuTrainer {
         let top = &ws.x[ws.layers.len()];
         run!("ln_fwd", uab(r, d), &[top, &last.p, &ws.rf, &ws.hidden], rows_groups);
         run!("gather", uab(q, d), &[&ws.hidden, &bufs.m_row, &ws.hm], linear(q * d));
-        self.gemm(rec, (q, d, v), &ws.hm, (d, 1), emb, (1, d), &ws.logits, false);
+        self.gemm(rec, (q, d, v), &ws.hm, (d, 1), emb, (1, d), &ws.logits, 0, None, PLAIN);
 
         let u = U { a: v as u32, b: q as u32, x: ls.max(0.0), ..Default::default() };
         run!("loss", u, &[&ws.logits, &bufs.targets, &ws.dl, &ws.losses], per_item(q));
@@ -1358,8 +1361,8 @@ impl GpuTrainer {
         run!("scale", ua(q * v), &[&ws.inv, &ws.dl], linear(q * v));
 
         // Backward: эмбеддинг как выходная матрица.
-        self.gemm(rec, (q, v, d), &ws.dl, (v, 1), emb, (d, 1), &ws.t1m, false);
-        self.gemm(rec, (v, q, d), &ws.dl, (1, v), &ws.hm, (d, 1), &t[0].g, true);
+        self.gemm(rec, (q, v, d), &ws.dl, (v, 1), emb, (d, 1), &ws.t1m, 0, None, GRAD_A);
+        self.gemm(rec, (v, q, d), &ws.dl, (1, v), &ws.hm, (d, 1), &t[0].g, ACC, None, GRAD_A);
         run!("scatter", uab(q, d), &[&ws.t1m, &bufs.m_row, &ws.t2], linear(q * d));
         run!("ln_bwd", uab(r, d), &[&ws.t2, top, &last.p, &ws.rf, &ws.dx], rows_groups);
         run!("ln_gw", uab(r, d), &[&ws.t2, top, &ws.rf, &last.g], per_item(d));
@@ -1367,12 +1370,11 @@ impl GpuTrainer {
         for (l, s) in ws.layers.iter().enumerate().rev() {
             let id = self.idx[l];
             run!("mul", ua(r * d), &[&ws.dx, &s.m2, &ws.masked], linear(r * d));
-            self.gemm(rec, (r, d, ff), &ws.masked, (d, 1), &t[id[W2]].p, (1, d), &ws.dz, false);
-            self.gemm(rec, (ff, r, d), &s.a, (1, ff), &ws.masked, (d, 1), &t[id[W2]].g, true);
+            self.gemm(rec, (r, d, ff), &ws.masked, (d, 1), &t[id[W2]].p, (1, d), &ws.dz, RELU2_GRAD, Some(&s.a), GRAD_A);
+            self.gemm(rec, (ff, r, d), &s.a, (1, ff), &ws.masked, (d, 1), &t[id[W2]].g, ACC, None, GRAD_B);
             run!("col_sum", uab(r, d), &[&ws.masked, &t[id[B2]].g], per_item(d));
-            run!("relu2_bwd", ua(r * ff), &[&s.z, &ws.dz], linear(r * ff));
-            self.gemm(rec, (r, ff, d), &ws.dz, (ff, 1), &t[id[W1]].p, (1, ff), &ws.t2, false);
-            self.gemm(rec, (d, r, ff), &s.ln2o, (1, d), &ws.dz, (ff, 1), &t[id[W1]].g, true);
+            self.gemm(rec, (r, ff, d), &ws.dz, (ff, 1), &t[id[W1]].p, (1, ff), &ws.t2, 0, None, GRAD_A);
+            self.gemm(rec, (d, r, ff), &s.ln2o, (1, d), &ws.dz, (ff, 1), &t[id[W1]].g, ACC, None, GRAD_B);
             run!("col_sum", uab(r, ff), &[&ws.dz, &t[id[B1]].g], per_item(ff));
             let acc = U { a: r as u32, b: d as u32, c: 1, ..Default::default() };
             run!("ln_bwd", acc, &[&ws.t2, &s.xa, &t[id[LN2W]].p, &s.r2, &ws.dx], rows_groups);
@@ -1382,10 +1384,10 @@ impl GpuTrainer {
             run!("gru_bwd", uab(mb.seqs * d, d),
                 &[&ws.masked, &s.g, &s.ht, &t[id[BZ]].p, &s.h, &bufs.seq, &ws.dg, &ws.dht],
                 linear(mb.seqs * d));
-            self.gemm(rec, (r, d, d), &ws.dg, (d, 1), &t[id[WZ]].p, (1, d), &ws.t2, false);
-            self.gemm(rec, (r, d, d), &ws.dht, (d, 1), &t[id[WH]].p, (1, d), &ws.t2, true);
-            self.gemm(rec, (d, r, d), &s.ln1o, (1, d), &ws.dg, (d, 1), &t[id[WZ]].g, true);
-            self.gemm(rec, (d, r, d), &s.ln1o, (1, d), &ws.dht, (d, 1), &t[id[WH]].g, true);
+            self.gemm(rec, (r, d, d), &ws.dg, (d, 1), &t[id[WZ]].p, (1, d), &ws.t2, 0, None, GRAD_A);
+            self.gemm(rec, (r, d, d), &ws.dht, (d, 1), &t[id[WH]].p, (1, d), &ws.t2, ACC, None, GRAD_A);
+            self.gemm(rec, (d, r, d), &s.ln1o, (1, d), &ws.dg, (d, 1), &t[id[WZ]].g, ACC, None, GRAD_B);
+            self.gemm(rec, (d, r, d), &s.ln1o, (1, d), &ws.dht, (d, 1), &t[id[WH]].g, ACC, None, GRAD_B);
             run!("col_sum", uab(r, d), &[&ws.dg, &t[id[BZ]].g], per_item(d));
             run!("ln_bwd", acc, &[&ws.t2, &ws.x[l], &t[id[LN1W]].p, &s.r1, &ws.dx], rows_groups);
             run!("ln_gw", uab(r, d), &[&ws.t2, &ws.x[l], &s.r1, &t[id[LN1W]].g], per_item(d));
@@ -1469,17 +1471,25 @@ impl GpuTrainer {
         }
         let u = U { a: trainable as u32, x: max_norm, ..Default::default() };
         rec.run("finalize", u, &[&self.state, &self.scalars], (1, 1));
-        for (t, _) in self.tensors.iter().zip(frozen).filter(|x| !*x.1) {
-            let u = U { a: t.len as u32, x: lr, y: t.decay, z: LION_B1, w: LION_B2, ..Default::default() };
-            let bufs = [&t.g, &self.scalars, &t.p, &t.m, &self.rejected];
-            rec.run("lion", u, &bufs, linear(t.len));
-        }
-        if self.ema_decay > 0.0 {
-            for t in &self.tensors {
-                let u = U { a: t.len as u32, x: 1.0 - decay as f32, ..Default::default() };
-                let bufs = [&t.p, &self.scalars, &self.rejected, &t.e];
-                rec.run("ema", u, &bufs, linear(t.len));
+        let ema_on = self.ema_decay > 0.0;
+        for (t, &is_frozen) in self.tensors.iter().zip(frozen) {
+            // EMA идёт и для замороженных тензоров, Lion — только для обучаемых.
+            let flags = u32::from(!is_frozen) | (u32::from(ema_on) << 1);
+            if flags == 0 {
+                continue;
             }
+            let u = U {
+                a: t.len as u32,
+                e: flags,
+                f: (1.0 - decay as f32).to_bits(),
+                x: lr,
+                y: t.decay,
+                z: LION_B1,
+                w: LION_B2,
+                ..Default::default()
+            };
+            let bufs = [&t.g, &self.scalars, &t.p, &t.m, &self.rejected, &t.e];
+            rec.run("lion_ema", u, &bufs, linear(t.len));
         }
 
         // 3. Одна загрузка uniform, один encoder, один submit.
