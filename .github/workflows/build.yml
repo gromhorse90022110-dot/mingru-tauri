@@ -92,7 +92,10 @@ jobs:
           '
 
       - name: Build Release APK (aarch64)
+        env:
+          RUSTFLAGS: "-C target-feature=+neon,+dotprod"
         run: npx tauri android build --apk --target aarch64
+        
 
       - name: Sign Release APK
         run: |
