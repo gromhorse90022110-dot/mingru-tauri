@@ -468,7 +468,9 @@ fn open_gpu() -> Result<Gpu, String> {
         required_features: features,
         required_limits: adapter.limits(),
         memory_hints: wgpu::MemoryHints::Performance,
-    }))
+    },
+               None,                                                     
+    ))
     .map_err(|e| format!("Не удалось создать GPU-устройство: {e}"))?;
     let error = Arc::new(Mutex::new(None));
     let sink = error.clone();
