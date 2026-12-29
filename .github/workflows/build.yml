@@ -72,13 +72,24 @@ jobs:
           '
           npx tauri icon app-icon.png
 
-      - name: Initialize Tauri Android & Patch SDK 34
+      - name: Initialize Tauri Android & Patch SDK 34 + Permissions
         run: |
           npx tauri android init --ci
           sed -i -E 's/targetSdk\s*=\s*[0-9]+/targetSdk = 34/g' src-tauri/gen/android/app/build.gradle.kts
           sed -i -E 's/targetSdkVersion\s+[0-9]+/targetSdkVersion 34/g' src-tauri/gen/android/app/build.gradle.kts || true
-          grep -q 'android:exported="true"' src-tauri/gen/android/app/src/main/AndroidManifest.xml || \
-            sed -i 's/<activity /<activity android:exported="true" /' src-tauri/gen/android/app/src/main/AndroidManifest.xml
+          python3 -c '
+          p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          s = open(p).read()
+          perms = """    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+          """
+          if "MANAGE_EXTERNAL_STORAGE" not in s:
+              s = s.replace("<application", perms + "    <application", 1)
+          if "android:exported=\"true\"" not in s:
+              s = s.replace("<activity ", "<activity android:exported=\"true\" ", 1)
+          open(p, "w").write(s)
+          '
 
       - name: Build Release APK (aarch64)
         run: npx tauri android build --apk --target aarch64
