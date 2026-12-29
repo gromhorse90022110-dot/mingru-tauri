@@ -1,4 +1,4 @@
-//! Нативный Vulkan compute-бэкенд обучения TransformerLM (wgpu 25).
+//! Нативный Vulkan compute-бэкенд обучения TransformerLM (wgpu 31).
 //!
 //! Все веса, градиенты, момент Lion и EMA живут в GPU-буферах.
 //! GEMM пробует FP16 (`enable f16;`); если компилятор WGSL его отвергает,
@@ -7,6 +7,7 @@
 use crate::model::{Batch, TransformerLM};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
@@ -529,7 +530,11 @@ struct Gpu {
     error: Arc<Mutex<Option<String>>>,
     /// FP16-версия GEMM, если устройство и компилятор WGSL её приняли.
     gemm_f16: Option<Kernel>,
+    /// Точность GEMM и причина отката на F32 для диагностики.
+    f16_status: String,
 }
+
+type MapReceiver = Receiver<Result<(), wgpu::BufferAsyncError>>;
 
 fn request_adapter(backends: wgpu::Backends) -> Option<wgpu::Adapter> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -562,7 +567,14 @@ fn open_gpu() -> Result<Gpu, String> {
     }))
     .map_err(|e| format!("Не удалось создать GPU-устройство: {e}"))?;
     let has_f16 = device.features().contains(wgpu::Features::SHADER_F16);
-    let gemm_f16 = if has_f16 { try_gemm_f16(&device) } else { None };
+    let (gemm_f16, f16_status) = if !has_f16 {
+        (None, "F32 (no SHADER_F16 feature)".to_string())
+    } else {
+        match try_gemm_f16(&device) {
+            Ok(kernel) => (Some(kernel), "FP16".to_string()),
+            Err(e) => (None, format!("F32 (WGSL err: {e})")),
+        }
+    };
     let error = Arc::new(Mutex::new(None));
     let sink = error.clone();
     // Без обработчика wgpu паникует на ошибке валидации или нехватке памяти.
@@ -571,24 +583,23 @@ fn open_gpu() -> Result<Gpu, String> {
             slot.get_or_insert_with(|| e.to_string());
         }
     }));
-    Ok(Gpu { device, queue, info: adapter.get_info(), error, gemm_f16 })
+    Ok(Gpu { device, queue, info: adapter.get_info(), error, gemm_f16, f16_status })
 }
 
-/// Компилирует FP16 GEMM внутри error scope; при ошибке валидации возвращает None.
-fn try_gemm_f16(device: &wgpu::Device) -> Option<Kernel> {
+/// Компилирует FP16 GEMM внутри error scope; при ошибке валидации возвращает её текст.
+fn try_gemm_f16(device: &wgpu::Device) -> Result<Kernel, String> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     // Директива enable обязана стоять раньше всех объявлений, включая struct U.
     let kernel = Kernel::new(device, "gemm", "enable f16;\n", GEMM_F16);
     match pollster::block_on(scope.pop()) {
-        None => Some(kernel),
-        Some(_) => None,
+        None => Ok(kernel),
+        Some(e) => Err(e.to_string()),
     }
 }
 
 pub fn probe_gpu() -> Result<String, String> {
     let gpu = open_gpu()?;
-    let precision = if gpu.gemm_f16.is_some() { "FP16" } else { "F32" };
-    Ok(format!("{} ({:?}, {precision})", gpu.info.name, gpu.info.backend))
+    Ok(format!("{} ({:?}, {})", gpu.info.name, gpu.info.backend, gpu.f16_status))
 }
 
 const STORAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
@@ -641,21 +652,48 @@ impl Gpu {
 
     /// Ждёт GPU и читает staging-буфер целиком.
     fn map_read(&self, staging: &wgpu::Buffer) -> Result<Vec<u32>, String> {
+        let rx = Self::map_start(staging);
+        self.map_finish(staging, &rx, None)
+    }
+
+    /// Запрашивает отображение буфера, не блокируя поток.
+    fn map_start(staging: &wgpu::Buffer) -> MapReceiver {
         let (tx, rx) = std::sync::mpsc::channel();
         staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .map_err(|_| "GPU не вернул результат".to_string())?
-            .map_err(|e| format!("Ошибка чтения GPU-буфера: {e}"))?;
-        let view = staging
-            .slice(..)
-            .get_mapped_range()
-            .map_err(|e| format!("Ошибка отображения GPU-буфера: {e}"))?;
-        let out = bytemuck::cast_slice::<u8, u32>(&view).to_vec();
-        drop(view);
+        rx
+    }
+
+    /// Ждёт указанный submit (None — самый последний), читает буфер и снимает отображение.
+    fn map_finish(
+        &self,
+        staging: &wgpu::Buffer,
+        rx: &MapReceiver,
+        submission: Option<wgpu::SubmissionIndex>,
+    ) -> Result<Vec<u32>, String> {
+        let wait = match submission {
+            Some(index) => wgpu::PollType::Wait { submission_index: Some(index), timeout: None },
+            None => wgpu::PollType::wait_indefinitely(),
+        };
+        let out = self
+            .device
+            .poll(wait)
+            .map_err(|e| format!("Ошибка ожидания GPU: {e}"))
+            .and_then(|_| {
+                // try_recv: если callback не вызван, поток не должен зависнуть.
+                rx.try_recv()
+                    .map_err(|_| "GPU не вернул результат".to_string())?
+                    .map_err(|e| format!("Ошибка чтения GPU-буфера: {e}"))?;
+                let view = staging
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| format!("Ошибка отображения GPU-буфера: {e}"))?;
+                Ok(bytemuck::cast_slice::<u8, u32>(&view).to_vec())
+            });
+        // И при ошибке буфер должен остаться пригодным для следующего шага.
         staging.unmap();
+        let out = out?;
         self.check()?;
         Ok(out)
     }
@@ -958,6 +996,47 @@ impl MicroBufs {
     }
 }
 
+/// Незавершённый readback и счётчики. Лежит в Mutex, потому что
+/// sync_to_model и export_opt принимают &self, но обязаны дочитать шаг.
+#[derive(Default)]
+struct Progress {
+    /// (слот staging, lr шага, выполнялась ли EMA).
+    pending: Option<(usize, f32, bool)>,
+    /// Receiver и submit незавершённого шага.
+    waiter: Option<(MapReceiver, wgpu::SubmissionIndex)>,
+    /// Результат, дочитанный flush'ем и ещё не отданный из train_group.
+    ready: Option<(f32, f32, bool)>,
+    opt_t: u64,
+    ema_t: u64,
+}
+
+impl Progress {
+    /// Дожидается незавершённого шага (если он есть) и учитывает его результат.
+    fn flush(&mut self, gpu: &Gpu, staging: &[wgpu::Buffer; 2]) -> Result<(), String> {
+        if let Some(result) = self.take_step(gpu, staging)? {
+            self.ready = Some(result);
+        }
+        Ok(())
+    }
+
+    fn take_step(&mut self, gpu: &Gpu, staging: &[wgpu::Buffer; 2]) -> Result<Option<(f32, f32, bool)>, String> {
+        let (Some((slot, _lr, ema)), Some((rx, submission))) = (self.pending.take(), self.waiter.take()) else {
+            return Ok(None);
+        };
+        let out = gpu.map_finish(&staging[slot], &rx, Some(submission))?;
+        let (norm, ok) = (f32::from_bits(out[1]), f32::from_bits(out[2]) > 0.5);
+        if !ok {
+            return Ok(Some((f32::NAN, norm, false)));
+        }
+        let rejected = out[4] > 0;
+        self.opt_t += 1;
+        if !rejected && ema {
+            self.ema_t += 1;
+        }
+        Ok(Some((f32::from_bits(out[3]), norm, rejected)))
+    }
+}
+
 pub struct GpuTrainer {
     gpu: Gpu,
     kernels: Kernels,
@@ -978,9 +1057,9 @@ pub struct GpuTrainer {
     rejected: wgpu::Buffer,
     parts: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
-    staging: wgpu::Buffer,
-    opt_t: u64,
-    ema_t: u64,
+    staging: [wgpu::Buffer; 2],
+    step_idx: u64,
+    progress: Mutex<Progress>,
     ema_decay: f64,
 }
 
@@ -1054,11 +1133,13 @@ impl GpuTrainer {
         let align = gpu.device.limits().min_uniform_buffer_offset_alignment as usize;
         let uniform_buf = uniform_buffer(&gpu.device, 512 * std::mem::size_of::<U>().next_multiple_of(align.max(1)));
         // scalars (4 слова) + rejected (1 слово).
-        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("step readback"),
-            size: 5 * 4,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let staging: [wgpu::Buffer; 2] = std::array::from_fn(|_| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("step readback"),
+                size: 5 * 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
         gpu.check()?;
         Ok(GpuTrainer {
@@ -1079,8 +1160,8 @@ impl GpuTrainer {
             scalars,
             rejected,
             parts,
-            opt_t: 0,
-            ema_t: 0,
+            step_idx: 0,
+            progress: Mutex::new(Progress::default()),
             ema_decay,
             gpu,
         })
@@ -1091,12 +1172,32 @@ impl GpuTrainer {
         if opt_m.len() != self.tensors.iter().map(|t| t.len).sum::<usize>() {
             return;
         }
+        // Старый шаг не должен увеличить opt_t после восстановления.
+        // Ошибка чтения сохраняется в gpu.error и всплывёт в следующем вызове.
+        let _ = self.flush_pending();
         let mut offset = 0;
         for t in &self.tensors {
             self.gpu.queue.write_buffer(&t.m, 0, bytemuck::cast_slice(&opt_m[offset..offset + t.len]));
             offset += t.len;
         }
-        self.opt_t = opt_t;
+        self.progress_mut().opt_t = opt_t;
+    }
+
+    fn progress_mut(&mut self) -> &mut Progress {
+        self.progress.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Дочитывает последний незавершённый staging-буфер.
+    fn flush_pending(&mut self) -> Result<(), String> {
+        let progress = self.progress.get_mut().unwrap_or_else(|e| e.into_inner());
+        progress.flush(&self.gpu, &self.staging)
+    }
+
+    /// То же для методов с &self; возвращает guard для чтения счётчиков.
+    fn flushed(&self) -> Result<std::sync::MutexGuard<'_, Progress>, String> {
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        progress.flush(&self.gpu, &self.staging)?;
+        Ok(progress)
     }
 
     fn prepare(&mut self, bt: &Batch, slot: usize) -> Result<Option<Micro>, String> {
@@ -1282,6 +1383,9 @@ impl GpuTrainer {
 
     /// Группа grad_accum → один шаг Lion + EMA.
     ///
+    /// Конвейер: возвращает результат ПРЕДЫДУЩЕГО шага, не дожидаясь текущего.
+    /// Самый первый вызов возвращает (0.0, 0.0, false).
+    ///
     /// Возвращает (mean_loss, grad_norm, rejected). rejected = часть обновлений дала
     /// NaN/Inf (повод уменьшить LR). mean_loss = NaN означает, что шаг пропущен целиком.
     #[allow(clippy::too_many_arguments)]
@@ -1331,7 +1435,10 @@ impl GpuTrainer {
         // 2. Список команд всего шага.
         // Кэш временно вынимается: Recorder держит заимствование self.
         let mut cache = std::mem::take(&mut self.bind_cache);
-        let decay = self.ema_decay.min((2.0 + self.ema_t as f64) / (11.0 + self.ema_t as f64));
+        // Предыдущий шаг ещё не прочитан: считаем, что его EMA выполнится.
+        let progress = self.progress_mut();
+        let ema_t = progress.ema_t + u64::from(progress.pending.is_some_and(|p| p.2));
+        let decay = self.ema_decay.min((2.0 + ema_t as f64) / (11.0 + ema_t as f64));
         let trainable: usize = self.tensors.iter().zip(frozen).filter(|x| !*x.1).map(|x| x.0.len).sum();
         let align = self.gpu.device.limits().min_uniform_buffer_offset_alignment as usize;
         let mut rec = Recorder::new(align);
@@ -1377,26 +1484,28 @@ impl GpuTrainer {
         enc.clear_buffer(&self.state, 0, None);
         enc.clear_buffer(&self.rejected, 0, None);
         rec.encode(&self.gpu.device, &self.kernels, uniform, &mut cache, &mut enc);
-        enc.copy_buffer_to_buffer(&self.scalars, 0, &self.staging, 0, 16);
-        enc.copy_buffer_to_buffer(&self.rejected, 0, &self.staging, 16, 4);
-        self.gpu.queue.submit(Some(enc.finish()));
+        let slot = (self.step_idx % 2) as usize;
+        enc.copy_buffer_to_buffer(&self.scalars, 0, &self.staging[slot], 0, 16);
+        enc.copy_buffer_to_buffer(&self.rejected, 0, &self.staging[slot], 16, 4);
+        let submission = self.gpu.queue.submit(Some(enc.finish()));
+        let rx = Gpu::map_start(&self.staging[slot]);
         drop(rec);
+        // Только после drop(rec): до него self заимствован.
+        self.step_idx += 1;
         self.bind_cache = cache;
         if let Some(buf) = grown {
             self.uniform_buf = buf;
         }
 
-        let out = self.gpu.map_read(&self.staging)?;
-        let (norm, ok) = (f32::from_bits(out[1]), f32::from_bits(out[2]) > 0.5);
-        if !ok {
-            return Ok((f32::NAN, norm, false));
-        }
-        let rejected = out[4] > 0;
-        self.opt_t += 1;
-        if !rejected && self.ema_decay > 0.0 {
-            self.ema_t += 1;
-        }
-        Ok((f32::from_bits(out[3]), norm, rejected))
+        let ema = self.ema_decay > 0.0;
+        let progress = self.progress.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Ждём только прошлый submit: текущий продолжает считаться на GPU.
+        let previous = progress.take_step(&self.gpu, &self.staging);
+        // Текущий шаг регистрируется даже при ошибке чтения прошлого.
+        progress.pending = Some((slot, lr, ema));
+        progress.waiter = Some((rx, submission));
+        let ready = progress.ready.take();
+        Ok(previous?.or(ready).unwrap_or((0.0, 0.0, false)))
     }
 
     pub fn sync_to_model(&self, model: &mut TransformerLM, use_ema: bool) -> Result<(), String> {
@@ -1405,7 +1514,9 @@ impl GpuTrainer {
         {
             return Err("Модель не соответствует GPU-тренеру".into());
         }
-        let ema = use_ema && self.ema_t > 0;
+        // Flush обязателен и при use_ema = false.
+        let ema_t = self.flushed()?.ema_t;
+        let ema = use_ema && ema_t > 0;
         let sources: Vec<(&wgpu::Buffer, usize)> =
             self.tensors.iter().map(|t| (if ema { &t.e } else { &t.p }, t.len)).collect();
         let data = self.gpu.read(&sources)?;
@@ -1419,11 +1530,18 @@ impl GpuTrainer {
     }
 
     pub fn export_opt(&self) -> Result<(Vec<f32>, u64), String> {
-        if self.opt_t == 0 {
+        let opt_t = self.flushed()?.opt_t;
+        if opt_t == 0 {
             return Ok((Vec::new(), 0));
         }
         let sources: Vec<(&wgpu::Buffer, usize)> = self.tensors.iter().map(|t| (&t.m, t.len)).collect();
         let data = self.gpu.read(&sources)?;
-        Ok((data.into_iter().map(f32::from_bits).collect(), self.opt_t))
+        Ok((data.into_iter().map(f32::from_bits).collect(), opt_t))
+    }
+}
+
+impl Drop for GpuTrainer {
+    fn drop(&mut self) {
+        let _ = self.flush_pending();
     }
 }
