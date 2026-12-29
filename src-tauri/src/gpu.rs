@@ -1003,7 +1003,7 @@ struct Progress {
     /// (слот staging, lr шага, выполнялась ли EMA).
     pending: Option<(usize, f32, bool)>,
     /// Receiver и submit незавершённого шага.
-    waiter: Option<(MapReceiver, wgpu::SubmissionIndex)>,
+    waiter: Option<(MapReceiver, Option<wgpu::SubmissionIndex>)>,
     /// Результат, дочитанный flush'ем и ещё не отданный из train_group.
     ready: Option<(f32, f32, bool)>,
     opt_t: u64,
@@ -1023,7 +1023,7 @@ impl Progress {
         let (Some((slot, _lr, ema)), Some((rx, submission))) = (self.pending.take(), self.waiter.take()) else {
             return Ok(None);
         };
-        let out = gpu.map_finish(&staging[slot], &rx, Some(submission))?;
+        let out = gpu.map_finish(&staging[slot], &rx, submission)?;
         let (norm, ok) = (f32::from_bits(out[1]), f32::from_bits(out[2]) > 0.5);
         if !ok {
             return Ok(Some((f32::NAN, norm, false)));
