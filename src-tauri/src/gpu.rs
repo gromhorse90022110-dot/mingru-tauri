@@ -1,8 +1,8 @@
 //! Нативный Vulkan compute-бэкенд обучения TransformerLM (wgpu 31).
 //!
 //! Все веса, градиенты, момент Lion и EMA живут в GPU-буферах.
-//! GEMM пробует FP16 (`enable f16;`); если компилятор WGSL его отвергает,
-//! используется F32. Остальные шейдеры всегда работают в F32.
+//! Все шейдеры работают в F32 (SHADER_F16 не требуется); GEMM использует
+//! тайл 32×32×16 под мобильные GPU (Adreno 7xx).
 
 use crate::model::{Batch, TransformerLM};
 use bytemuck::{Pod, Zeroable};
@@ -76,67 +76,14 @@ const SCATTER: &str = r#"
 "#;
 
 // C[a×b] = A·B (+C при e=1); c = K; шаги: A(f,g), B(h,d).
-// Тайл 16×16×16: 64 потока по 4 элемента грузят A и B в разделяемую память,
-// затем каждый поток считает блок 2×2 выхода.
+// Тайл 32×32×16: 64 потока по 8 элементов грузят A (32 строки × 16 K)
+// и B (16 K × 32 столбца), затем каждый поток считает блок 4×4 выхода.
 const GEMM: &str = r#"
 @group(0) @binding(1) var<storage, read> A: array<f32>;
 @group(0) @binding(2) var<storage, read> B: array<f32>;
 @group(0) @binding(3) var<storage, read_write> C: array<f32>;
-var<workgroup> tileA: array<f32, 256>;
-var<workgroup> tileB: array<f32, 256>;
-@compute @workgroup_size(8, 8) fn main(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(local_invocation_index) li: u32,
-) {
-  let M = u.a; let N = u.b; let K = u.c;
-  let m0 = wg.y * 16u; let n0 = wg.x * 16u;
-  let row = lid.y * 2u; let col = lid.x * 2u;
-  var acc = vec4<f32>(0.0);
-  for (var k0 = 0u; k0 < K; k0 = k0 + 16u) {
-    workgroupBarrier();
-    for (var s = 0u; s < 4u; s = s + 1u) {
-      let e = li * 4u + s;
-      let i = e / 16u; let j = e % 16u;
-      var a = 0.0;
-      if (m0 + i < M && k0 + j < K) { a = A[(m0 + i) * u.f + (k0 + j) * u.g]; }
-      tileA[e] = a;
-      var b = 0.0;
-      if (k0 + i < K && n0 + j < N) { b = B[(k0 + i) * u.h + (n0 + j) * u.d]; }
-      tileB[e] = b;
-    }
-    workgroupBarrier();
-    for (var k = 0u; k < 16u; k = k + 1u) {
-      let a0 = tileA[row * 16u + k];
-      let a1 = tileA[row * 16u + 16u + k];
-      let b0 = tileB[k * 16u + col];
-      let b1 = tileB[k * 16u + col + 1u];
-      acc += vec4<f32>(a0, a0, a1, a1) * vec4<f32>(b0, b1, b0, b1);
-    }
-  }
-  for (var i = 0u; i < 2u; i = i + 1u) {
-    for (var j = 0u; j < 2u; j = j + 1u) {
-      let m = m0 + row + i; let n = n0 + col + j;
-      if (m < M && n < N) {
-        let at = m * N + n;
-        var v = acc[i * 2u + j];
-        if (u.e == 1u) { v += C[at]; }
-        C[at] = v;
-      }
-    }
-  }
-}
-"#;
-
-// FP16-вариант GEMM: тайл 32×32×16, тайлы и умножения в f16, накопление в f32.
-// 64 потока по 8 элементов грузят A (32 строки × 16 K) и B (16 K × 32 столбца),
-// затем каждый поток считает блок 4×4 выхода.
-const GEMM_F16: &str = r#"
-@group(0) @binding(1) var<storage, read> A: array<f32>;
-@group(0) @binding(2) var<storage, read> B: array<f32>;
-@group(0) @binding(3) var<storage, read_write> C: array<f32>;
-var<workgroup> tileA: array<f16, 512>;
-var<workgroup> tileB: array<f16, 512>;
+var<workgroup> tileA: array<f32, 512>;
+var<workgroup> tileB: array<f32, 512>;
 @compute @workgroup_size(8, 8) fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
@@ -157,21 +104,21 @@ var<workgroup> tileB: array<f16, 512>;
       let am = e / 16u; let ak = e % 16u;
       var a = 0.0;
       if (m0 + am < M && k0 + ak < K) { a = A[(m0 + am) * u.f + (k0 + ak) * u.g]; }
-      tileA[e] = f16(a);
+      tileA[e] = a;
       // B хранится как [k 0..16][столбец 0..32]
       let bk = e / 32u; let bn = e % 32u;
       var b = 0.0;
       if (k0 + bk < K && n0 + bn < N) { b = B[(k0 + bk) * u.h + (n0 + bn) * u.d]; }
-      tileB[e] = f16(b);
+      tileB[e] = b;
     }
     workgroupBarrier();
     for (var k = 0u; k < 16u; k = k + 1u) {
       let at = k * 32u + col;
-      let bv = vec4<f16>(tileB[at], tileB[at + 1u], tileB[at + 2u], tileB[at + 3u]);
-      acc0 += vec4<f32>(bv * tileA[row * 16u + k]);
-      acc1 += vec4<f32>(bv * tileA[(row + 1u) * 16u + k]);
-      acc2 += vec4<f32>(bv * tileA[(row + 2u) * 16u + k]);
-      acc3 += vec4<f32>(bv * tileA[(row + 3u) * 16u + k]);
+      let bv = vec4<f32>(tileB[at], tileB[at + 1u], tileB[at + 2u], tileB[at + 3u]);
+      acc0 += bv * tileA[row * 16u + k];
+      acc1 += bv * tileA[(row + 1u) * 16u + k];
+      acc2 += bv * tileA[(row + 2u) * 16u + k];
+      acc3 += bv * tileA[(row + 3u) * 16u + k];
     }
   }
   var acc = array<vec4<f32>, 4>(acc0, acc1, acc2, acc3);
@@ -528,10 +475,8 @@ struct Gpu {
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
     error: Arc<Mutex<Option<String>>>,
-    /// FP16-версия GEMM, если устройство и компилятор WGSL её приняли.
-    gemm_f16: Option<Kernel>,
-    /// Точность GEMM и причина отката на F32 для диагностики.
-    f16_status: String,
+    /// Есть ли у адаптера SHADER_F16 (только для диагностики, GEMM всегда F32).
+    has_f16: bool,
 }
 
 type MapReceiver = Receiver<Result<(), wgpu::BufferAsyncError>>;
@@ -556,25 +501,14 @@ fn open_gpu() -> Result<Gpu, String> {
     let adapter = request_adapter(wgpu::Backends::VULKAN)
         .or_else(|| request_adapter(wgpu::Backends::all()))
         .ok_or("GPU-адаптер с поддержкой compute не найден")?;
-    // SHADER_F16 включается, если есть.
-    let features = adapter.features() & wgpu::Features::SHADER_F16;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("trainer"),
-        required_features: features,
+        required_features: wgpu::Features::empty(),
         required_limits: adapter.limits(),
         memory_hints: wgpu::MemoryHints::Performance,
         ..Default::default()
     }))
     .map_err(|e| format!("Не удалось создать GPU-устройство: {e}"))?;
-    let has_f16 = device.features().contains(wgpu::Features::SHADER_F16);
-    let (gemm_f16, f16_status) = if !has_f16 {
-        (None, "F32 (no SHADER_F16 feature)".to_string())
-    } else {
-        match try_gemm_f16(&device) {
-            Ok(kernel) => (Some(kernel), "FP16".to_string()),
-            Err(e) => (None, format!("F32 (WGSL err: {e})")),
-        }
-    };
     let error = Arc::new(Mutex::new(None));
     let sink = error.clone();
     // Без обработчика wgpu паникует на ошибке валидации или нехватке памяти.
@@ -583,23 +517,14 @@ fn open_gpu() -> Result<Gpu, String> {
             slot.get_or_insert_with(|| e.to_string());
         }
     }));
-    Ok(Gpu { device, queue, info: adapter.get_info(), error, gemm_f16, f16_status })
-}
-
-/// Компилирует FP16 GEMM внутри error scope; при ошибке валидации возвращает её текст.
-fn try_gemm_f16(device: &wgpu::Device) -> Result<Kernel, String> {
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    // Директива enable обязана стоять раньше всех объявлений, включая struct U.
-    let kernel = Kernel::new(device, "gemm", "enable f16;\n", GEMM_F16);
-    match pollster::block_on(scope.pop()) {
-        None => Ok(kernel),
-        Some(e) => Err(e.to_string()),
-    }
+    let has_f16 = adapter.features().contains(wgpu::Features::SHADER_F16);
+    Ok(Gpu { device, queue, info: adapter.get_info(), error, has_f16 })
 }
 
 pub fn probe_gpu() -> Result<String, String> {
     let gpu = open_gpu()?;
-    Ok(format!("{} ({:?}, {})", gpu.info.name, gpu.info.backend, gpu.f16_status))
+    let f16 = if gpu.has_f16 { "есть" } else { "нет" };
+    Ok(format!("{} ({:?}, GEMM F32 32x32x16, SHADER_F16: {f16})", gpu.info.name, gpu.info.backend))
 }
 
 const STORAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
@@ -1040,7 +965,7 @@ impl Progress {
 pub struct GpuTrainer {
     gpu: Gpu,
     kernels: Kernels,
-    /// Сторона выходного тайла GEMM: 32 для FP16-ядра, 16 для F32.
+    /// Сторона выходного тайла GEMM.
     gemm_tile: usize,
     d: usize,
     ff: usize,
@@ -1090,23 +1015,18 @@ impl GpuTrainer {
             return Err("Число тензоров не совпадает с конфигурацией".into());
         }
 
-        let mut gpu = open_gpu()?;
+        let gpu = open_gpu()?;
         let biggest = model.params.iter().map(Vec::len).max().unwrap_or(0) * 4;
         if biggest > gpu.device.limits().max_storage_buffer_binding_size as usize {
             return Err("Тензор модели не помещается в storage-буфер GPU".into());
         }
 
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let gemm_f16 = gpu.gemm_f16.take();
-        let gemm_tile = if gemm_f16.is_some() { 32 } else { 16 };
-        let mut kernels: Kernels = SHADERS
+        let gemm_tile = 32;
+        let kernels: Kernels = SHADERS
             .iter()
-            .filter(|&&(name, _)| name != "gemm" || gemm_f16.is_none())
             .map(|&(name, body)| (name, Kernel::new(&gpu.device, name, "", body)))
             .collect();
-        if let Some(kernel) = gemm_f16 {
-            kernels.insert("gemm", kernel);
-        }
         if let Some(e) = pollster::block_on(scope.pop()) {
             return Err(format!("Ошибка компиляции WGSL: {e}"));
         }
@@ -1487,7 +1407,8 @@ impl GpuTrainer {
         let slot = (self.step_idx % 2) as usize;
         enc.copy_buffer_to_buffer(&self.scalars, 0, &self.staging[slot], 0, 16);
         enc.copy_buffer_to_buffer(&self.rejected, 0, &self.staging[slot], 16, 4);
-        let submission = self.gpu.queue.submit(Some(enc.finish()));
+        // .into(): подходит и для submit → SubmissionIndex, и для → Option<SubmissionIndex>.
+        let submission: Option<wgpu::SubmissionIndex> = self.gpu.queue.submit(Some(enc.finish())).into();
         let rx = Gpu::map_start(&self.staging[slot]);
         drop(rec);
         // Только после drop(rec): до него self заимствован.
