@@ -641,7 +641,7 @@ impl Gpu {
         staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = self.device.poll(wgpu::PollType::wait());
         rx.recv()
             .map_err(|_| "GPU не вернул результат".to_string())?
             .map_err(|e| format!("Ошибка чтения GPU-буфера: {e}"))?;
