@@ -82,8 +82,8 @@ const GEMM: &str = r#"
 @group(0) @binding(1) var<storage, read> A: array<f32>;
 @group(0) @binding(2) var<storage, read> B: array<f32>;
 @group(0) @binding(3) var<storage, read_write> C: array<f32>;
-var<workgroup> tileA: array<f32, 512>;
-var<workgroup> tileB: array<f32, 512>;
+var<workgroup> tileA: array<vec4<f32>, 128>; // [32 строки][4 × vec4 по k]
+var<workgroup> tileB: array<vec4<f32>, 128>; // [16 k][8 × vec4 по столбцам]
 @compute @workgroup_size(8, 8) fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
@@ -101,24 +101,32 @@ var<workgroup> tileB: array<f32, 512>;
     for (var s = 0u; s < 8u; s = s + 1u) {
       let e = li * 8u + s;
       // A хранится как [строка 0..32][k 0..16]
-      let am = e / 16u; let ak = e % 16u;
+      let am = e >> 4u; let ak = e & 15u;
       var a = 0.0;
       if (m0 + am < M && k0 + ak < K) { a = A[(m0 + am) * u.f + (k0 + ak) * u.g]; }
-      tileA[e] = a;
+      tileA[e >> 2u][e & 3u] = a;
       // B хранится как [k 0..16][столбец 0..32]
-      let bk = e / 32u; let bn = e % 32u;
+      let bk = e >> 5u; let bn = e & 31u;
       var b = 0.0;
       if (k0 + bk < K && n0 + bn < N) { b = B[(k0 + bk) * u.h + (n0 + bn) * u.d]; }
-      tileB[e] = b;
+      tileB[e >> 2u][e & 3u] = b;
     }
     workgroupBarrier();
-    for (var k = 0u; k < 16u; k = k + 1u) {
-      let at = k * 32u + col;
-      let bv = vec4<f32>(tileB[at], tileB[at + 1u], tileB[at + 2u], tileB[at + 3u]);
-      acc0 += bv * tileA[row * 16u + k];
-      acc1 += bv * tileA[(row + 1u) * 16u + k];
-      acc2 += bv * tileA[(row + 2u) * 16u + k];
-      acc3 += bv * tileA[(row + 3u) * 16u + k];
+    for (var k = 0u; k < 16u; k = k + 4u) {
+      let bt = k * 8u + lid.x;
+      let b0 = tileB[bt];
+      let b1 = tileB[bt + 8u];
+      let b2 = tileB[bt + 16u];
+      let b3 = tileB[bt + 24u];
+      let at = lid.y * 16u + (k >> 2u);
+      let a0 = tileA[at];
+      let a1 = tileA[at + 4u];
+      let a2 = tileA[at + 8u];
+      let a3 = tileA[at + 12u];
+      acc0 += b0 * a0.x + b1 * a0.y + b2 * a0.z + b3 * a0.w;
+      acc1 += b0 * a1.x + b1 * a1.y + b2 * a1.z + b3 * a1.w;
+      acc2 += b0 * a2.x + b1 * a2.y + b2 * a2.z + b3 * a2.w;
+      acc3 += b0 * a3.x + b1 * a3.y + b2 * a3.z + b3 * a3.w;
     }
   }
   var acc = array<vec4<f32>, 4>(acc0, acc1, acc2, acc3);
@@ -142,14 +150,27 @@ const LN_FWD: &str = r#"
 @group(0) @binding(2) var<storage, read> W: array<f32>;
 @group(0) @binding(3) var<storage, read_write> R: array<f32>;
 @group(0) @binding(4) var<storage, read_write> O: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
-  let n = g.x; if (n >= u.a) { return; }
-  let d = u.b; let o = n * d;
+var<workgroup> sh: array<f32, 64>;
+@compute @workgroup_size(64) fn main(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(num_workgroups) nw: vec3<u32>,
+) {
+  let n = wg.x + wg.y * nw.x; if (n >= u.a) { return; }
+  let d = u.b; let o = n * d; let l = lid.x;
   var s = 0.0;
-  for (var j = 0u; j < d; j = j + 1u) { s += X[o + j] * X[o + j]; }
-  let r = 1.0 / sqrt(s / f32(d) + 1e-5);
-  R[n] = r;
-  for (var j = 0u; j < d; j = j + 1u) { O[o + j] = X[o + j] * r * W[j]; }
+  for (var j = l; j < d; j += 64u) { let x = X[o + j]; s += x * x; }
+  sh[l] = s;
+  workgroupBarrier();
+  if (l == 0u) {
+    var t = 0.0;
+    for (var i = 0u; i < 64u; i += 1u) { t += sh[i]; }
+    sh[0] = t;
+  }
+  workgroupBarrier();
+  let r = 1.0 / sqrt(sh[0] / f32(d) + 1e-5);
+  if (l == 0u) { R[n] = r; }
+  for (var j = l; j < d; j += 64u) { O[o + j] = X[o + j] * r * W[j]; }
 }
 "#;
 
@@ -160,14 +181,28 @@ const LN_BWD: &str = r#"
 @group(0) @binding(3) var<storage, read> W: array<f32>;
 @group(0) @binding(4) var<storage, read> R: array<f32>;
 @group(0) @binding(5) var<storage, read_write> O: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
-  let n = g.x; if (n >= u.a) { return; }
-  let d = u.b; let o = n * d;
+var<workgroup> sh: array<f32, 64>;
+@compute @workgroup_size(64) fn main(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(num_workgroups) nw: vec3<u32>,
+) {
+  let n = wg.x + wg.y * nw.x; if (n >= u.a) { return; }
+  let d = u.b; let o = n * d; let l = lid.x;
   var s = 0.0;
-  for (var j = 0u; j < d; j = j + 1u) { s += DY[o + j] * W[j] * X[o + j]; }
+  for (var j = l; j < d; j += 64u) { s += DY[o + j] * W[j] * X[o + j]; }
+  sh[l] = s;
+  workgroupBarrier();
+  if (l == 0u) {
+    var t = 0.0;
+    for (var i = 0u; i < 64u; i += 1u) { t += sh[i]; }
+    sh[0] = t;
+  }
+  workgroupBarrier();
+  let dot_all = sh[0];
   let r = R[n]; let r3 = r * r * r / f32(d);
-  for (var j = 0u; j < d; j = j + 1u) {
-    var v = r * DY[o + j] * W[j] - r3 * s * X[o + j];
+  for (var j = l; j < d; j += 64u) {
+    var v = r * DY[o + j] * W[j] - r3 * dot_all * X[o + j];
     if (u.c == 1u) { v += O[o + j]; }
     O[o + j] = v;
   }
@@ -180,11 +215,23 @@ const LN_GW: &str = r#"
 @group(0) @binding(2) var<storage, read> X: array<f32>;
 @group(0) @binding(3) var<storage, read> R: array<f32>;
 @group(0) @binding(4) var<storage, read_write> G: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
-  let j = g.x; if (j >= u.b) { return; }
+var<workgroup> sh: array<f32, 64>;
+@compute @workgroup_size(64) fn main(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(num_workgroups) nw: vec3<u32>,
+) {
+  let j = wg.x + wg.y * nw.x; if (j >= u.b) { return; }
+  let l = lid.x;
   var s = 0.0;
-  for (var i = 0u; i < u.a; i = i + 1u) { s += DY[i * u.b + j] * X[i * u.b + j] * R[i]; }
-  G[j] += s;
+  for (var i = l; i < u.a; i += 64u) { let at = i * u.b + j; s += DY[at] * X[at] * R[i]; }
+  sh[l] = s;
+  workgroupBarrier();
+  if (l == 0u) {
+    var t = 0.0;
+    for (var i = 0u; i < 64u; i += 1u) { t += sh[i]; }
+    G[j] += t;
+  }
 }
 "#;
 
@@ -192,11 +239,23 @@ const LN_GW: &str = r#"
 const COL_SUM: &str = r#"
 @group(0) @binding(1) var<storage, read> A: array<f32>;
 @group(0) @binding(2) var<storage, read_write> G: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
-  let j = g.x; if (j >= u.b) { return; }
+var<workgroup> sh: array<f32, 64>;
+@compute @workgroup_size(64) fn main(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(num_workgroups) nw: vec3<u32>,
+) {
+  let j = wg.x + wg.y * nw.x; if (j >= u.b) { return; }
+  let l = lid.x;
   var s = 0.0;
-  for (var i = 0u; i < u.a; i = i + 1u) { s += A[i * u.b + j]; }
-  G[j] += s;
+  for (var i = l; i < u.a; i += 64u) { s += A[i * u.b + j]; }
+  sh[l] = s;
+  workgroupBarrier();
+  if (l == 0u) {
+    var t = 0.0;
+    for (var i = 0u; i < 64u; i += 1u) { t += sh[i]; }
+    G[j] += t;
+  }
 }
 "#;
 
@@ -313,37 +372,65 @@ const LOSS: &str = r#"
 @group(0) @binding(2) var<storage, read> TG: array<u32>;
 @group(0) @binding(3) var<storage, read_write> DL: array<f32>;
 @group(0) @binding(4) var<storage, read_write> LS: array<vec2<f32>>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
-  let q = g.x; if (q >= u.b) { return; }
-  let V = u.a; let o = q * V;
-  var mx = -3.4e38; var ok = true;
-  for (var v = 0u; v < V; v = v + 1u) {
-    let l = LG[o + v];
-    if (!fin(l)) { ok = false; }
-    mx = max(mx, l);
+var<workgroup> sh: array<f32, 64>;
+var<workgroup> sh2: array<f32, 64>;
+@compute @workgroup_size(64) fn main(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(num_workgroups) nw: vec3<u32>,
+) {
+  let q = wg.x + wg.y * nw.x; if (q >= u.b) { return; }
+  let V = u.a; let o = q * V; let l = lid.x;
+  // 1) максимум строки и признак не-finite
+  var lmx = -3.4e38; var lbad = 0.0;
+  for (var v = l; v < V; v += 64u) {
+    let x = LG[o + v];
+    if (!fin(x)) { lbad = 1.0; }
+    lmx = max(lmx, x);
   }
-  var sm = 0.0; var sum = 0.0;
-  if (ok) {
-    for (var v = 0u; v < V; v = v + 1u) {
-      let dlt = LG[o + v] - mx;
-      sm += exp(dlt); sum += dlt;
-    }
-    ok = fin(sm) && sm > 0.0;
+  sh[l] = lmx; sh2[l] = lbad;
+  workgroupBarrier();
+  if (l == 0u) {
+    var a = sh[0]; var b = sh2[0];
+    for (var i = 1u; i < 64u; i += 1u) { a = max(a, sh[i]); b = max(b, sh2[i]); }
+    sh[0] = a; sh2[0] = b;
   }
-  if (!ok) {
-    for (var v = 0u; v < V; v = v + 1u) { DL[o + v] = 0.0; }
-    LS[q] = vec2<f32>(0.0, 0.0);
+  workgroupBarrier();
+  let mx = sh[0]; let bad = sh2[0];
+  workgroupBarrier();
+  // 2) сумма экспонент и сумма сдвинутых логитов
+  var lsm_part = 0.0; var lsum = 0.0;
+  for (var v = l; v < V; v += 64u) {
+    let dlt = LG[o + v] - mx;
+    lsm_part += exp(dlt); lsum += dlt;
+  }
+  sh[l] = lsm_part; sh2[l] = lsum;
+  workgroupBarrier();
+  if (l == 0u) {
+    var a = 0.0; var b = 0.0;
+    for (var i = 0u; i < 64u; i += 1u) { a += sh[i]; b += sh2[i]; }
+    sh[0] = a; sh2[0] = b;
+  }
+  workgroupBarrier();
+  let sm = sh[0]; let sum = sh2[0];
+  // 3) градиент
+  if (!(bad == 0.0 && fin(sm) && sm > 0.0)) {
+    for (var v = l; v < V; v += 64u) { DL[o + v] = 0.0; }
+    if (l == 0u) { LS[q] = vec2<f32>(0.0, 0.0); }
     return;
   }
-  let t = TG[q]; let lsm = log(sm); let ls = u.x;
-  let loss = -((1.0 - ls) * (LG[o + t] - mx - lsm) + ls * (sum / f32(V) - lsm));
+  let t = TG[q]; let ls = u.x;
   let eps = ls / f32(V);
-  for (var v = 0u; v < V; v = v + 1u) {
+  for (var v = l; v < V; v += 64u) {
     var p = exp(LG[o + v] - mx) / sm - eps;
     if (v == t) { p -= 1.0 - ls; }
     DL[o + v] = p;
   }
-  LS[q] = vec2<f32>(loss, 1.0);
+  if (l == 0u) {
+    let lsm = log(sm);
+    let loss = -((1.0 - ls) * (LG[o + t] - mx - lsm) + ls * (sum / f32(V) - lsm));
+    LS[q] = vec2<f32>(loss, 1.0);
+  }
 }
 "#;
 
@@ -794,6 +881,13 @@ fn linear(n: usize) -> (u32, u32) {
     (groups.div_ceil(y) as u32, y as u32)
 }
 
+/// Одна workgroup из 64 потоков на строку (столбец). До 32768 это (n, 1),
+/// дальше сетка 2D, чтобы не превысить лимит dispatch по одной оси.
+fn per_item(n: usize) -> (u32, u32) {
+    let y = n.div_ceil(32768).max(1);
+    (n.div_ceil(y) as u32, y as u32)
+}
+
 fn ua(a: usize) -> U {
     U { a: a as u32, ..Default::default() }
 }
@@ -1223,8 +1317,7 @@ impl GpuTrainer {
         let t = &self.tensors;
         let emb = &t[0].p;
         let last = &t[t.len() - 1];
-        let rows_groups = (r.div_ceil(64) as u32, 1);
-        let col_groups = |n: usize| (n.div_ceil(64) as u32, 1);
+        let rows_groups = per_item(r);
         macro_rules! run {
             ($name:expr, $u:expr, $bufs:expr, $groups:expr) => {
                 rec.run($name, $u, $bufs, $groups)
@@ -1260,7 +1353,7 @@ impl GpuTrainer {
         self.gemm(rec, (q, d, v), &ws.hm, (d, 1), emb, (1, d), &ws.logits, false);
 
         let u = U { a: v as u32, b: q as u32, x: ls.max(0.0), ..Default::default() };
-        run!("loss", u, &[&ws.logits, &bufs.targets, &ws.dl, &ws.losses], col_groups(q));
+        run!("loss", u, &[&ws.logits, &bufs.targets, &ws.dl, &ws.losses], per_item(q));
         run!("loss_sum", uab(0, q), &[&ws.losses, &ws.inv, &self.state], (1, 1));
         run!("scale", ua(q * v), &[&ws.inv, &ws.dl], linear(q * v));
 
@@ -1269,21 +1362,21 @@ impl GpuTrainer {
         self.gemm(rec, (v, q, d), &ws.dl, (1, v), &ws.hm, (d, 1), &t[0].g, true);
         run!("scatter", uab(q, d), &[&ws.t1m, &bufs.m_row, &ws.t2], linear(q * d));
         run!("ln_bwd", uab(r, d), &[&ws.t2, top, &last.p, &ws.rf, &ws.dx], rows_groups);
-        run!("ln_gw", uab(r, d), &[&ws.t2, top, &ws.rf, &last.g], col_groups(d));
+        run!("ln_gw", uab(r, d), &[&ws.t2, top, &ws.rf, &last.g], per_item(d));
 
         for (l, s) in ws.layers.iter().enumerate().rev() {
             let id = self.idx[l];
             run!("mul", ua(r * d), &[&ws.dx, &s.m2, &ws.masked], linear(r * d));
             self.gemm(rec, (r, d, ff), &ws.masked, (d, 1), &t[id[W2]].p, (1, d), &ws.dz, false);
             self.gemm(rec, (ff, r, d), &s.a, (1, ff), &ws.masked, (d, 1), &t[id[W2]].g, true);
-            run!("col_sum", uab(r, d), &[&ws.masked, &t[id[B2]].g], col_groups(d));
+            run!("col_sum", uab(r, d), &[&ws.masked, &t[id[B2]].g], per_item(d));
             run!("relu2_bwd", ua(r * ff), &[&s.z, &ws.dz], linear(r * ff));
             self.gemm(rec, (r, ff, d), &ws.dz, (ff, 1), &t[id[W1]].p, (1, ff), &ws.t2, false);
             self.gemm(rec, (d, r, ff), &s.ln2o, (1, d), &ws.dz, (ff, 1), &t[id[W1]].g, true);
-            run!("col_sum", uab(r, ff), &[&ws.dz, &t[id[B1]].g], col_groups(ff));
+            run!("col_sum", uab(r, ff), &[&ws.dz, &t[id[B1]].g], per_item(ff));
             let acc = U { a: r as u32, b: d as u32, c: 1, ..Default::default() };
             run!("ln_bwd", acc, &[&ws.t2, &s.xa, &t[id[LN2W]].p, &s.r2, &ws.dx], rows_groups);
-            run!("ln_gw", uab(r, d), &[&ws.t2, &s.xa, &s.r2, &t[id[LN2W]].g], col_groups(d));
+            run!("ln_gw", uab(r, d), &[&ws.t2, &s.xa, &s.r2, &t[id[LN2W]].g], per_item(d));
 
             run!("mul", ua(r * d), &[&ws.dx, &s.m1, &ws.masked], linear(r * d));
             run!("gru_bwd", uab(mb.seqs * d, d),
@@ -1293,9 +1386,9 @@ impl GpuTrainer {
             self.gemm(rec, (r, d, d), &ws.dht, (d, 1), &t[id[WH]].p, (1, d), &ws.t2, true);
             self.gemm(rec, (d, r, d), &s.ln1o, (1, d), &ws.dg, (d, 1), &t[id[WZ]].g, true);
             self.gemm(rec, (d, r, d), &s.ln1o, (1, d), &ws.dht, (d, 1), &t[id[WH]].g, true);
-            run!("col_sum", uab(r, d), &[&ws.dg, &t[id[BZ]].g], col_groups(d));
+            run!("col_sum", uab(r, d), &[&ws.dg, &t[id[BZ]].g], per_item(d));
             run!("ln_bwd", acc, &[&ws.t2, &ws.x[l], &t[id[LN1W]].p, &s.r1, &ws.dx], rows_groups);
-            run!("ln_gw", uab(r, d), &[&ws.t2, &ws.x[l], &s.r1, &t[id[LN1W]].g], col_groups(d));
+            run!("ln_gw", uab(r, d), &[&ws.t2, &ws.x[l], &s.r1, &t[id[LN1W]].g], per_item(d));
         }
 
         run!("emb_add", uab(v, d), &[&ws.dx, &bufs.off, &bufs.pos, &t[0].g], linear(v * d));
