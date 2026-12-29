@@ -21,7 +21,7 @@ rand = "0.8"
 unicode-normalization = "0.1"
 base64 = "0.22"
 matrixmultiply = "0.3"
-wgpu = "24"
+wgpu = "25"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 
