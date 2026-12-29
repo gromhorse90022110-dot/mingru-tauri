@@ -2,9 +2,12 @@ pub mod bpe;
 pub mod model;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -24,12 +27,10 @@ pub struct AppState {
     pub history: Mutex<Vec<Progress>>,
 }
 
-/// Блокировка, переживающая «отравление» мьютекса после паники в другом потоке.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Копия модели для фонового обучения: оригинал остаётся доступен для генерации и оценки.
 fn snapshot(s: &ModelState) -> ModelState {
     ModelState {
         model: s.model.clone(),
@@ -53,14 +54,11 @@ fn run_training(app: AppHandle, data: TrainData, params: TrainParams, prev: Opti
     let state = app.state::<AppState>();
     let control = Arc::clone(&state.control);
 
-    // Паника внутри обучения не должна навсегда оставить флаг `training` взведённым.
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         model::train(&data, &params, prev.as_ref(), &control, |progress: Progress| {
-            // Прогресс построения BPE нужен только для индикатора, не для графика.
             if progress.stage != "bpe" {
                 lock(&state.history).push(progress.clone());
             }
-            // Ошибка отправки события не должна прерывать обучение.
             let _ = app.emit("train-progress", &progress);
         })
     }))
@@ -90,10 +88,6 @@ fn run_training(app: AppHandle, data: TrainData, params: TrainParams, prev: Opti
     state.training.store(false, Ordering::SeqCst);
     let _ = app.emit("train-finished", result);
 }
-
-// Команды в корне крейта не должны быть `pub`: иначе `tauri::command`
-// создаёт конфликтующие макросы и проект не компилируется.
-// `command(async)` уводит тяжёлую работу и ожидание мьютексов с главного потока.
 
 #[tauri::command(async)]
 fn start_training(app: AppHandle, data: TrainData, params: TrainParams) -> Result<(), String> {
@@ -196,7 +190,6 @@ fn save_model_json(state: State<'_, AppState>) -> Result<String, String> {
 
 #[tauri::command(async)]
 fn load_model_json(state: State<'_, AppState>, json_str: String) -> Result<Value, String> {
-    // Разбор идёт без блокировки, чтобы не задерживать остальные команды.
     let loaded = ModelState::from_json(&json_str)?;
     let info = summary(&loaded);
 
@@ -229,9 +222,74 @@ fn get_model_status(state: State<'_, AppState>) -> Value {
     };
     status["training"] = json!(state.training.load(Ordering::SeqCst));
     status["paused"] = json!(state.control.pause.load(Ordering::SeqCst));
-    // Точки для восстановления графика после перезагрузки WebView.
     status["history"] = json!(*lock(&state.history));
     status
+}
+
+#[tauri::command(async)]
+fn save_file(
+    app: AppHandle,
+    filename: String,
+    content: String,
+    is_base64: bool,
+) -> Result<String, String> {
+    let bytes = if is_base64 {
+        let b64 = content.split_once(',').map(|(_, b)| b).unwrap_or(&content);
+        STANDARD
+            .decode(b64)
+            .map_err(|e| format!("Ошибка декодирования base64: {e}"))?
+    } else {
+        content.into_bytes()
+    };
+
+    let safe_name: String = filename
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        "export.txt".to_string()
+    } else {
+        safe_name
+    };
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() % 100_000)
+        .unwrap_or(0);
+    let stamped_name = match safe_name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}_{ts}.{ext}"),
+        None => format!("{safe_name}_{ts}"),
+    };
+
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/storage/emulated/0/Download"),
+        PathBuf::from("/storage/emulated/0/Documents"),
+    ];
+    if let Ok(d) = app.path().download_dir() {
+        dirs.push(d);
+    }
+    if let Ok(d) = app.path().app_data_dir() {
+        dirs.push(d);
+    }
+
+    let mut last_err = String::from("Нет доступных папок для записи");
+    for dir in dirs {
+        let _ = std::fs::create_dir_all(&dir);
+        for name in [&safe_name, &stamped_name] {
+            let path = dir.join(name);
+            match std::fs::write(&path, &bytes) {
+                Ok(()) => return Ok(path.to_string_lossy().into_owned()),
+                Err(e) => last_err = format!("{}: {e}", path.display()),
+            }
+        }
+    }
+    Err(format!("Не удалось сохранить файл ({last_err})"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -251,6 +309,7 @@ pub fn run() {
             save_model_json,
             load_model_json,
             get_model_status,
+            save_file,
         ])
         .run(tauri::generate_context!())
         .expect("ошибка при запуске приложения Tauri");
