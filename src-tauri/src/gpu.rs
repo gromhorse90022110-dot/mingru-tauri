@@ -237,6 +237,17 @@ fn write_c(at: u32, w: u32, add: bool, v: vec4<f32>) {
 }
 "#;
 
+// Fusion: OUT = RES + (A·B + bias), drop_p == 0. Только при N, кратном 4, без накопления.
+const GEMM_C_BIAS_RES: &str = r#"
+@group(0) @binding(3) var<storage, read_write> C: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> BIAS: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> RES: array<vec4<f32>>;
+fn write_c(at: u32, w: u32, add: bool, v: vec4<f32>) {
+  let i = at >> 2u;
+  C[i] = RES[i] + (v + BIAS[(at % u.b) >> 2u]);
+}
+"#;
+
 const GEMM_UNSCALED: &str = "fn gemm_scale() -> f32 { return 1.0; }\n";
 
 // Произведение умножается на INV[0] до накопления (вместо отдельного прохода по dL).
@@ -246,13 +257,14 @@ fn gemm_scale() -> f32 { return INV[0]; }
 "#;
 
 /// (имя пайплайна, объявление и запись C, множитель произведения).
-const GEMMS: [(&str, &str, &str); 6] = [
+const GEMMS: [(&str, &str, &str); 7] = [
     ("gemm", GEMM_C_SCALAR, GEMM_UNSCALED),
     ("gemm_v4", GEMM_C_VEC4, GEMM_UNSCALED),
     ("gemm_inv", GEMM_C_SCALAR, GEMM_INV),
     ("gemm_v4_inv", GEMM_C_VEC4, GEMM_INV),
     ("gemm_relu2", GEMM_C_RELU2, GEMM_UNSCALED),
     ("gemm_drelu2", GEMM_C_DRELU2, GEMM_UNSCALED),
+    ("gemm_bias_res", GEMM_C_BIAS_RES, GEMM_UNSCALED),
 ];
 
 // a = строки, b = d
@@ -272,10 +284,18 @@ var<workgroup> sh: array<f32, 64>;
   var s = 0.0;
   for (var j = l; j < d; j += 64u) { let x = X[o + j]; s += hsum(x * x); }
   sh[l] = s;
+  // Двухуровневая редукция 8×8: каждый поток пишет только в свой диапазон.
+  workgroupBarrier();
+  if (l < 8u) {
+    let b0i = l * 8u;
+    var t = sh[b0i];
+    for (var i = 1u; i < 8u; i += 1u) { t += sh[b0i + i]; }
+    sh[b0i] = t;
+  }
   workgroupBarrier();
   if (l == 0u) {
-    var t = 0.0;
-    for (var i = 0u; i < 64u; i += 1u) { t += sh[i]; }
+    var t = sh[0];
+    for (var i = 8u; i < 64u; i += 8u) { t += sh[i]; }
     sh[0] = t;
   }
   workgroupBarrier();
@@ -303,10 +323,18 @@ var<workgroup> sh: array<f32, 64>;
   var s = 0.0;
   for (var j = l; j < d; j += 64u) { s += hsum(DY[o + j] * W[j] * X[o + j]); }
   sh[l] = s;
+  // Двухуровневая редукция 8×8: каждый поток пишет только в свой диапазон.
+  workgroupBarrier();
+  if (l < 8u) {
+    let b0i = l * 8u;
+    var t = sh[b0i];
+    for (var i = 1u; i < 8u; i += 1u) { t += sh[b0i + i]; }
+    sh[b0i] = t;
+  }
   workgroupBarrier();
   if (l == 0u) {
-    var t = 0.0;
-    for (var i = 0u; i < 64u; i += 1u) { t += sh[i]; }
+    var t = sh[0];
+    for (var i = 8u; i < 64u; i += 8u) { t += sh[i]; }
     sh[0] = t;
   }
   workgroupBarrier();
@@ -371,10 +399,18 @@ var<workgroup> sh: array<f32, 64>;
     for (var j = l; j < d; j += 64u) { s += hsum(DY[q * d + j] * W[j] * X[o + j]); }
   }
   sh[l] = s;
+  // Двухуровневая редукция 8×8: каждый поток пишет только в свой диапазон.
+  workgroupBarrier();
+  if (l < 8u) {
+    let b0i = l * 8u;
+    var t = sh[b0i];
+    for (var i = 1u; i < 8u; i += 1u) { t += sh[b0i + i]; }
+    sh[b0i] = t;
+  }
   workgroupBarrier();
   if (l == 0u) {
-    var t = 0.0;
-    for (var i = 0u; i < 64u; i += 1u) { t += sh[i]; }
+    var t = sh[0];
+    for (var i = 8u; i < 64u; i += 8u) { t += sh[i]; }
     sh[0] = t;
   }
   workgroupBarrier();
@@ -457,9 +493,10 @@ const GRU_FWD: &str = r#"
   let n = u.b / WD; let c = g.x; if (c >= n || g.y >= u.a) { return; }
   let sq = SEQ[g.y];
   var h = T(0.0);
+  let bz = BZ[c];
   for (var t = 0u; t < sq.y; t = t + 1u) {
     let i = (sq.x + t) * n + c;
-    let z = 1.0 / (1.0 + exp(-clamp(G[i] + BZ[c], T(-30.0), T(30.0))));
+    let z = 1.0 / (1.0 + exp(-clamp(G[i] + bz, T(-30.0), T(30.0))));
     h = (1.0 - z) * h + z * HT[i];
     H[i] = h;
   }
@@ -479,10 +516,11 @@ const GRU_BWD: &str = r#"
   let n = u.b / WD; let c = g.x; if (c >= n || g.y >= u.a) { return; }
   let sq = SEQ[g.y];
   var delta = T(0.0); var zn = T(0.0);
+  let bz = BZ[c];
   for (var k = 0u; k < sq.y; k = k + 1u) {
     let t = sq.y - 1u - k;
     let i = (sq.x + t) * n + c;
-    let z = 1.0 / (1.0 + exp(-clamp(G[i] + BZ[c], T(-30.0), T(30.0))));
+    let z = 1.0 / (1.0 + exp(-clamp(G[i] + bz, T(-30.0), T(30.0))));
     var prev = T(0.0);
     if (t > 0u) { prev = H[i - n]; }
     delta = DH[i] + delta * (1.0 - zn);
@@ -625,9 +663,16 @@ var<workgroup> sh2: array<f32, 64>;
   }
   sh[l] = hmax(lmx); sh2[l] = lbad;
   workgroupBarrier();
+  if (l < 8u) {
+    let b0i = l * 8u;
+    var a = sh[b0i]; var b = sh2[b0i];
+    for (var i = 1u; i < 8u; i += 1u) { a = max(a, sh[b0i + i]); b = max(b, sh2[b0i + i]); }
+    sh[b0i] = a; sh2[b0i] = b;
+  }
+  workgroupBarrier();
   if (l == 0u) {
     var a = sh[0]; var b = sh2[0];
-    for (var i = 1u; i < 64u; i += 1u) { a = max(a, sh[i]); b = max(b, sh2[i]); }
+    for (var i = 8u; i < 64u; i += 8u) { a = max(a, sh[i]); b = max(b, sh2[i]); }
     sh[0] = a; sh2[0] = b;
   }
   workgroupBarrier();
@@ -645,9 +690,16 @@ var<workgroup> sh2: array<f32, 64>;
   }
   sh[l] = hsum_l(lsm_part); sh2[l] = hsum_l(lsum);
   workgroupBarrier();
+  if (l < 8u) {
+    let b0i = l * 8u;
+    var a = sh[b0i]; var b = sh2[b0i];
+    for (var i = 1u; i < 8u; i += 1u) { a += sh[b0i + i]; b += sh2[b0i + i]; }
+    sh[b0i] = a; sh2[b0i] = b;
+  }
+  workgroupBarrier();
   if (l == 0u) {
-    var a = 0.0; var b = 0.0;
-    for (var i = 0u; i < 64u; i += 1u) { a += sh[i]; b += sh2[i]; }
+    var a = sh[0]; var b = sh2[0];
+    for (var i = 8u; i < 64u; i += 8u) { a += sh[i]; b += sh2[i]; }
     sh[0] = a; sh2[0] = b;
   }
   workgroupBarrier();
@@ -1397,6 +1449,8 @@ pub struct GpuTrainer {
     e_all: wgpu::Buffer,
     /// (decay, frozen) на каждый чанк плоского буфера.
     info: wgpu::Buffer,
+    /// Маска frozen, записанная в info; пустая — ещё не записывали.
+    info_frozen: Vec<bool>,
     /// Длина плоских буферов в словах.
     total: usize,
     ws: Option<Workspace>,
@@ -1525,6 +1579,7 @@ impl GpuTrainer {
             m_all,
             e_all,
             info,
+            info_frozen: Vec::new(),
             total,
             ws: None,
             micro_pool: Vec::new(),
@@ -1767,13 +1822,19 @@ impl GpuTrainer {
                 self.gemm(rec, (r, d, ff), &s.ln2o, (d, 1), par(id[W1]), (ff, 1), &s.z, false);
                 run!("bias_relu2", uab(r, ff), [par(id[B1]), &s.z, &s.a], grid(ff / w, r));
             }
-            self.gemm(rec, (r, ff, d), &s.a, (ff, 1), par(id[W2]), (d, 1), &ws.y, false);
-            if drop {
-                let u = U { a: r as u32, b: seed, c: 2 * l as u32 + 1, d: d as u32, x: drop_p, ..Default::default() };
-                run!("bias_drop_res", u, [par(id[B2]), &s.xa, &ws.y, &s.m2, out], grid(d / w, r));
+            if !drop && d % 4 == 0 {
+                // ws.y в backward не нужен, поэтому промежуточный результат не пишется.
+                let bufs = [(&s.a).into(), par(id[W2]), out.into(), par(id[B2]), (&s.xa).into()];
+                self.gemm_run(rec, "gemm_bias_res", (r, ff, d), (ff, 1), (d, 1), false, &bufs);
             } else {
-                let u = U { a: r as u32, d: d as u32, ..Default::default() };
-                run!("bias_res", u, [par(id[B2]), &s.xa, &ws.y, out], grid(d / w, r));
+                self.gemm(rec, (r, ff, d), &s.a, (ff, 1), par(id[W2]), (d, 1), &ws.y, false);
+                if drop {
+                    let u = U { a: r as u32, b: seed, c: 2 * l as u32 + 1, d: d as u32, x: drop_p, ..Default::default() };
+                    run!("bias_drop_res", u, [par(id[B2]), &s.xa, &ws.y, &s.m2, out], grid(d / w, r));
+                } else {
+                    let u = U { a: r as u32, d: d as u32, ..Default::default() };
+                    run!("bias_res", u, [par(id[B2]), &s.xa, &ws.y, out], grid(d / w, r));
+                }
             }
         }
 
@@ -1799,6 +1860,7 @@ impl GpuTrainer {
         drop_p: f32,
         ls: f32,
         seed: u32,
+        frozen: &[bool],
     ) {
         self.encode_forward(rec, ws, mb, bufs, &self.p_all, drop_p, ls, seed);
         let (d, ff, v) = (self.d, self.ff, self.v);
@@ -1820,14 +1882,38 @@ impl GpuTrainer {
             };
         }
 
+        // Замороженные градиенты не считаются: SUMSQ и LION их всё равно пропускают.
+        let train = |i: usize| !frozen[i];
+        // below[l]: есть ли что обучать ниже слоя l (эмбеддинг или слои 0..l).
+        let mut below = vec![train(0)];
+        for id in &self.idx {
+            let prev = below[below.len() - 1];
+            below.push(prev || id.iter().any(|&i| train(i)));
+        }
+        let need_dx = below[ws.layers.len()];
+
         // Backward: эмбеддинг как выходная матрица.
-        self.gemm_inv(rec, (q, v, d), &ws.logits, (v, 1), emb, (d, 1), &ws.t1m, false, &ws.inv);
-        self.gemm_inv(rec, (v, q, d), &ws.logits, (1, v), &ws.hm, (d, 1), grad(0), true, &ws.inv);
-        run!("ln_bwd_top", uab(r, d), [&ws.t1m, top, par(top_i), &ws.rf, &bufs.m_inv, &ws.dx], rows_groups);
-        run!("ln_gw_top", uab(r, d), [&ws.t1m, top, &ws.rf, &bufs.m_inv, grad(top_i)], per_item(d.div_ceil(8)));
+        if need_dx || train(top_i) {
+            self.gemm_inv(rec, (q, v, d), &ws.logits, (v, 1), emb, (d, 1), &ws.t1m, false, &ws.inv);
+        }
+        if train(0) {
+            self.gemm_inv(rec, (v, q, d), &ws.logits, (1, v), &ws.hm, (d, 1), grad(0), true, &ws.inv);
+        }
+        if need_dx {
+            run!("ln_bwd_top", uab(r, d), [&ws.t1m, top, par(top_i), &ws.rf, &bufs.m_inv, &ws.dx], rows_groups);
+        }
+        if train(top_i) {
+            run!("ln_gw_top", uab(r, d), [&ws.t1m, top, &ws.rf, &bufs.m_inv, grad(top_i)], per_item(d.div_ceil(8)));
+        }
 
         for (l, s) in ws.layers.iter().enumerate().rev() {
             let id = self.idx[l];
+            // Ниже и в этом слое обучать нечего: backward окончен.
+            if !below[l + 1] {
+                break;
+            }
+            let lower = below[l];
+            let need_gru = lower || [WZ, WH, BZ, LN1W].iter().any(|&k| train(id[k]));
             // Без dropout маска равна 1: берём dx напрямую (он не меняется, пока читается).
             let masked = if drop {
                 run!("mul", ua(v4(r * d)), [&ws.dx, &s.m2, &ws.masked], linear(v4(r * d)));
@@ -1838,8 +1924,15 @@ impl GpuTrainer {
             if ff % 4 != 0 {
                 self.gemm(rec, (r, d, ff), masked, (d, 1), par(id[W2]), (1, d), &ws.dz, false);
             }
-            self.gemm(rec, (ff, r, d), &s.a, (1, ff), masked, (d, 1), grad(id[W2]), true);
-            run!("col_sum", uab(r, d), [masked, grad(id[B2])], per_item(d.div_ceil(8)));
+            if train(id[W2]) {
+                self.gemm(rec, (ff, r, d), &s.a, (1, ff), masked, (d, 1), grad(id[W2]), true);
+            }
+            if train(id[B2]) {
+                run!("col_sum", uab(r, d), [masked, grad(id[B2])], per_item(d.div_ceil(8)));
+            }
+            if !(need_gru || [W1, B1, LN2W].iter().any(|&k| train(id[k]))) {
+                break;
+            }
             if ff % 4 == 0 {
                 let bufs = [masked.into(), par(id[W2]), (&ws.dz).into(), (&s.z).into()];
                 self.gemm_run(rec, "gemm_drelu2", (r, d, ff), (d, 1), (1, d), false, &bufs);
@@ -1847,12 +1940,26 @@ impl GpuTrainer {
                 run!("relu2_bwd", ua(v4(r * ff)), [&s.z, &ws.dz], linear(v4(r * ff)));
             }
             self.gemm(rec, (r, ff, d), &ws.dz, (ff, 1), par(id[W1]), (1, ff), &ws.t2, false);
-            self.gemm(rec, (d, r, ff), &s.ln2o, (1, d), &ws.dz, (ff, 1), grad(id[W1]), true);
-            run!("col_sum", uab(r, ff), [&ws.dz, grad(id[B1])], per_item(ff.div_ceil(8)));
+            if train(id[W1]) {
+                self.gemm(rec, (d, r, ff), &s.ln2o, (1, d), &ws.dz, (ff, 1), grad(id[W1]), true);
+            }
+            if train(id[B1]) {
+                run!("col_sum", uab(r, ff), [&ws.dz, grad(id[B1])], per_item(ff.div_ceil(8)));
+            }
+            if !(need_gru || train(id[LN2W])) {
+                break;
+            }
             let acc = U { a: r as u32, b: d as u32, c: 1, ..Default::default() };
-            run!("ln_bwd", acc, [&ws.t2, &s.xa, par(id[LN2W]), &s.r2, &ws.dx], rows_groups);
-            run!("ln_gw", uab(r, d), [&ws.t2, &s.xa, &s.r2, grad(id[LN2W])], per_item(d.div_ceil(8)));
+            if need_gru {
+                run!("ln_bwd", acc, [&ws.t2, &s.xa, par(id[LN2W]), &s.r2, &ws.dx], rows_groups);
+            }
+            if train(id[LN2W]) {
+                run!("ln_gw", uab(r, d), [&ws.t2, &s.xa, &s.r2, grad(id[LN2W])], per_item(d.div_ceil(8)));
+            }
 
+            if !need_gru {
+                break;
+            }
             let masked = if drop {
                 run!("mul", ua(v4(r * d)), [&ws.dx, &s.m1, &ws.masked], linear(v4(r * d)));
                 &ws.masked
@@ -1862,16 +1969,30 @@ impl GpuTrainer {
             run!("gru_bwd", uab(mb.seqs, d),
                 [masked, &s.g, &s.ht, par(id[BZ]), &s.h, &bufs.seq, &ws.dg, &ws.dht],
                 grid(d / w, mb.seqs));
-            self.gemm(rec, (r, d, d), &ws.dg, (d, 1), par(id[WZ]), (1, d), &ws.t2, false);
-            self.gemm(rec, (r, d, d), &ws.dht, (d, 1), par(id[WH]), (1, d), &ws.t2, true);
-            self.gemm(rec, (d, r, d), &s.ln1o, (1, d), &ws.dg, (d, 1), grad(id[WZ]), true);
-            self.gemm(rec, (d, r, d), &s.ln1o, (1, d), &ws.dht, (d, 1), grad(id[WH]), true);
-            run!("col_sum", uab(r, d), [&ws.dg, grad(id[BZ])], per_item(d.div_ceil(8)));
-            run!("ln_bwd", acc, [&ws.t2, &ws.x[l], par(id[LN1W]), &s.r1, &ws.dx], rows_groups);
-            run!("ln_gw", uab(r, d), [&ws.t2, &ws.x[l], &s.r1, grad(id[LN1W])], per_item(d.div_ceil(8)));
+            if lower || train(id[LN1W]) {
+                self.gemm(rec, (r, d, d), &ws.dg, (d, 1), par(id[WZ]), (1, d), &ws.t2, false);
+                self.gemm(rec, (r, d, d), &ws.dht, (d, 1), par(id[WH]), (1, d), &ws.t2, true);
+            }
+            if train(id[WZ]) {
+                self.gemm(rec, (d, r, d), &s.ln1o, (1, d), &ws.dg, (d, 1), grad(id[WZ]), true);
+            }
+            if train(id[WH]) {
+                self.gemm(rec, (d, r, d), &s.ln1o, (1, d), &ws.dht, (d, 1), grad(id[WH]), true);
+            }
+            if train(id[BZ]) {
+                run!("col_sum", uab(r, d), [&ws.dg, grad(id[BZ])], per_item(d.div_ceil(8)));
+            }
+            if lower {
+                run!("ln_bwd", acc, [&ws.t2, &ws.x[l], par(id[LN1W]), &s.r1, &ws.dx], rows_groups);
+            }
+            if train(id[LN1W]) {
+                run!("ln_gw", uab(r, d), [&ws.t2, &ws.x[l], &s.r1, grad(id[LN1W])], per_item(d.div_ceil(8)));
+            }
         }
 
-        run!("emb_add", uab(v, d), [&ws.dx, &bufs.off, &bufs.pos, grad(0)], per_item(v));
+        if train(0) {
+            run!("emb_add", uab(v, d), [&ws.dx, &bufs.off, &bufs.pos, grad(0)], per_item(v));
+        }
     }
 
     /// Сбрасывает кэш bind group, если тренер переместился в памяти.
@@ -1997,15 +2118,20 @@ impl GpuTrainer {
             for (i, mb) in &micros {
                 let micro_seed = seed ^ (*i as u32).wrapping_mul(0x9E37_79B9);
                 let bufs = &self.micro_pool[mb.slot];
-                self.encode_micro(&mut rec, ws, mb, bufs, drop_p.max(0.0), label_smoothing, micro_seed);
+                self.encode_micro(&mut rec, ws, mb, bufs, drop_p.max(0.0), label_smoothing, micro_seed, frozen);
             }
         }
-        let mut info = vec![[0.0f32, 1.0]; self.total / CHUNK];
-        for (t, _) in self.tensors.iter().zip(frozen).filter(|x| !*x.1) {
-            let first = t.offset as usize / (CHUNK * 4);
-            info[first..first + t.len.max(1).div_ceil(CHUNK)].fill([t.decay, 0.0]);
+        // decay постоянен, поэтому info меняется только вместе с frozen.
+        // self здесь заимствован Recorder'ом: кэш обновляется после drop(rec).
+        let info_changed = self.info_frozen.as_slice() != frozen;
+        if info_changed {
+            let mut info = vec![[0.0f32, 1.0]; self.total / CHUNK];
+            for (t, _) in self.tensors.iter().zip(frozen).filter(|x| !*x.1) {
+                let first = t.offset as usize / (CHUNK * 4);
+                info[first..first + t.len.max(1).div_ceil(CHUNK)].fill([t.decay, 0.0]);
+            }
+            self.gpu.queue.write_buffer(&self.info, 0, bytemuck::cast_slice(&info));
         }
-        self.gpu.queue.write_buffer(&self.info, 0, bytemuck::cast_slice(&info));
         let n4 = self.total / 4;
         let bufs = [(&self.g_all).into(), (&self.parts).into(), (&self.info).into()];
         rec.run("sumsq", ua(n4), &bufs, (PARTS / 64, 1));
@@ -2055,6 +2181,9 @@ impl GpuTrainer {
         // Только после drop(rec): до него self заимствован.
         self.step_idx += 1;
         self.bind_cache = cache;
+        if info_changed {
+            self.info_frozen = frozen.to_vec();
+        }
         if let Some(buf) = grown {
             self.uniform_buf = buf;
         }
