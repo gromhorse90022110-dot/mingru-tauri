@@ -573,7 +573,21 @@ if(t!==null)state.rawText=t;
 function renderRawCount(){$('rawCount').textContent=fmtInt(state.rawText.length);}
 function renderText(){$('rawText').value=state.rawText;renderRawCount();}
 $('rawText').addEventListener('input',()=>{state.rawText=$('rawText').value;renderRawCount();saveText();});
-$('btnRawFile').onclick=()=>$('fileRaw').click();
+$('btnRawFile').onclick=async()=>{
+if(window.__TAURI__&&window.__TAURI__.dialog){
+try{
+const path=await window.__TAURI__.dialog.open({multiple:false,filters:[{name:'Text',extensions:['txt']}]});
+if(!path)return;
+const[raw,wasCp1251]=await invoke('read_text_file',{path});
+if(wasCp1251)log('Файл не в UTF-8 — прочитан как Windows-1251','warn');
+const t=raw.replace(/\r\n?/g,'\n');
+state.rawText=state.rawText.trim()?state.rawText+'\n\n'+t:t;
+renderText();saveText(true);
+log('Загружен текст: +'+fmtInt(t.length)+' символов','ok');
+}catch(err){log('Ошибка чтения файла: '+errText(err),'err');}
+return;}
+$('fileRaw').click();};
+
 $('fileRaw').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
 try{const buf=await f.arrayBuffer();let t;
 try{t=new TextDecoder('utf-8',{fatal:true}).decode(buf);}
