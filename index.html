@@ -85,6 +85,9 @@ details.card>summary::before{content:"▸";color:var(--acc)}details.card[open]>s
 details.card>summary h3{margin:0;flex:1;flex-wrap:wrap}details.card[open]>summary{margin-bottom:14px}
 .verdict{background:var(--bg2);border-radius:10px;padding:12px;margin:10px 0;white-space:pre-line}
 :focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button,label,summary{touch-action:manipulation}
+#log,.ds-list{overscroll-behavior:contain}
+@media(hover:none){.btn:hover{transform:none}}
 </style>
 </head>
 <body>
@@ -104,7 +107,7 @@ details.card>summary h3{margin:0;flex:1;flex-wrap:wrap}details.card[open]>summar
 <button data-tab="export">Экспорт</button>
 </nav>
 <div class="card" style="padding:12px 16px;margin-bottom:14px"><label class="chk"><input type="checkbox" id="noLimits"> Снять все лимиты</label>
-<small style="display:block;color:var(--txt2);margin-top:4px">Любые значения принимаются и сохраняются в экспорт. Слишком большие значения могут превысить лимит памяти GPU, странные — испортить ответы.</small></div>
+<small style="display:block;color:var(--txt2);margin-top:4px">Любые значения принимаются и сохраняются в экспорт. Внимание: слишком большие значения могут превысить лимит памяти GPU и прервать обучение, а необычные — испортить ответы.</small></div>
 <section class="tab active" id="tab-data">
 <div class="card"><h3>Добавить пару</h3>
 <div class="row">
@@ -186,7 +189,7 @@ details.card>summary h3{margin:0;flex:1;flex-wrap:wrap}details.card[open]>summar
 <div class="col"><label class="chk"><input type="checkbox" id="trChartLive" checked> Перерисовывать график во время обучения (выкл — быстрее)</label></div>
 </div>
 </div>
-<div class="card"><h3>Заморозка весов <span class="hint">маска по группам и слоям · сохраняется в браузере</span></h3>
+<div class="card"><h3>Заморозка весов <span class="hint">маска по группам и слоям · сохраняется на устройстве</span></h3>
 <div class="row">
 <div class="col"><label class="chk"><input type="checkbox" id="trFreeze"> Включить заморозку</label></div>
 <div class="col"><label>Момент включения</label><select id="frzWhen"><option value="frac" selected>После доли шагов (trFreezeFrac)</option><option value="now">Сразу (с 0-го шага)</option></select></div>
@@ -346,11 +349,25 @@ const fmtInt=n=>n>=1e6?(n/1e6).toFixed(2)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':''+M
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const perfMode=()=>($('trPerfMode')?$('trPerfMode').value:'normal');
 const nowStr=()=>new Date().toLocaleTimeString();
-function log(msg,cls=''){const el=$('log'),d=document.createElement('div');
-d.innerHTML=`<span class="t">[${nowStr()}]</span> <span class="${cls}">${esc(msg)}</span>`;
-el.appendChild(d);el.scrollTop=el.scrollHeight;
-if(el.children.length>450){const n=el.children.length-400;
-for(let i=0;i<n;i++)el.removeChild(el.firstChild);}}
+const LOG_KEEP=400,LOG_MAX=450;
+let _logQueue=[],_logPending=false;
+function log(msg,cls=''){
+_logQueue.push({time:nowStr(),msg:String(msg),cls});
+if(_logQueue.length>LOG_MAX)_logQueue.splice(0,_logQueue.length-LOG_KEEP);
+if(_logPending)return;_logPending=true;
+if(document.hidden)setTimeout(flushLog,0);else requestAnimationFrame(flushLog);}
+function flushLog(){_logPending=false;
+const el=$('log'),q=_logQueue;_logQueue=[];if(!q.length)return;
+const stick=el.scrollHeight-el.scrollTop-el.clientHeight<40;
+const frag=document.createDocumentFragment();
+for(const it of q){const d=document.createElement('div'),t=document.createElement('span'),m=document.createElement('span');
+t.className='t';t.textContent='['+it.time+']';m.className=it.cls;m.textContent=it.msg;
+d.append(t,' ',m);frag.appendChild(d);}
+const total=el.childElementCount+q.length;
+if(total>LOG_MAX){const drop=Math.min(el.childElementCount,total-LOG_KEEP);
+if(drop>0){const r=document.createRange();r.setStartBefore(el.firstElementChild);r.setEndAfter(el.children[drop-1]);r.deleteContents();}}
+el.appendChild(frag);
+if(stick)el.scrollTop=el.scrollHeight;}
 window.addEventListener('error',e=>{log('JS-ошибка: '+e.message,'err');});
 window.addEventListener('unhandledrejection',e=>{
 const r=e.reason;
@@ -483,7 +500,7 @@ $('tabs').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)
 document.querySelectorAll('#tabs button').forEach(x=>x.classList.remove('active'));
 document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
 b.classList.add('active');$('tab-'+b.dataset.tab).classList.add('active');
-if(b.dataset.tab==='train')drawChart();});
+if(b.dataset.tab==='train'){drawChart(true);const lg=$('log');lg.scrollTop=lg.scrollHeight;}});
 for(const [id,lbl] of [['genTemp','vTemp'],['genTopP','vTopP'],['genRep','vRep']])
 $(id).addEventListener('input',e=>$(lbl).textContent=e.target.value);
 $('cfgShareLayers').addEventListener('change',()=>{$('cfgUniqueLayers').disabled=!$('cfgShareLayers').checked;updateFreezeInfo();});
@@ -556,7 +573,7 @@ try{localStorage.setItem(LS_TEXT,snap);
 if(IDB.ok)await IDB.del('rawText');}
 catch(e){
 if(e&&e.name==='QuotaExceededError')
-log('Текст не сохранён: не хватает места ни в IndexedDB, ни в localStorage. Он останется только до закрытия вкладки.','err');
+log('Текст не сохранён: не хватает места ни в IndexedDB, ни в localStorage. Он останется только до закрытия приложения.','err');
 else log('Ошибка сохранения текста: '+(e&&e.message||e),'warn');}}
 window.addEventListener('pagehide',()=>{if(_textDirty)_flushText();});
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&_textDirty)_flushText();});
@@ -573,8 +590,14 @@ if(t!==null)state.rawText=t;
 function renderRawCount(){$('rawCount').textContent=fmtInt(state.rawText.length);}
 function renderText(){$('rawText').value=state.rawText;renderRawCount();}
 $('rawText').addEventListener('input',()=>{state.rawText=$('rawText').value;renderRawCount();saveText();});
+// Системный диалог Tauri; при сбое — запасной <input type="file">
+const hasNativeDialog=()=>!!(window.__TAURI__&&window.__TAURI__.dialog&&window.__TAURI__.dialog.open);
+const _useInput={fileRaw:false,fileModel:false};
+function fallbackToInput(id){_useInput[id]=true;
+log('Если окно выбора файла не открылось, нажмите кнопку загрузки ещё раз','warn');$(id).click();}
+function takeInputFlag(id){const v=_useInput[id];_useInput[id]=false;return v;}
 $('btnRawFile').onclick=async()=>{
-if(window.__TAURI__&&window.__TAURI__.dialog){
+if(takeInputFlag('fileRaw')||!hasNativeDialog())return $('fileRaw').click();
 try{
 const path=await window.__TAURI__.dialog.open({multiple:false,filters:[{name:'Text',extensions:['txt']}]});
 if(!path)return;
@@ -584,9 +607,7 @@ const t=raw.replace(/\r\n?/g,'\n');
 state.rawText=state.rawText.trim()?state.rawText+'\n\n'+t:t;
 renderText();saveText(true);
 log('Загружен текст: +'+fmtInt(t.length)+' символов','ok');
-}catch(err){log('Ошибка чтения файла: '+errText(err),'err');}
-return;}
-$('fileRaw').click();};
+}catch(err){log('Ошибка чтения файла: '+errText(err),'err');fallbackToInput('fileRaw');}};
 
 $('fileRaw').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
 try{const buf=await f.arrayBuffer();let t;
@@ -602,6 +623,14 @@ const trainMode=()=>$('trMode').value;
 try{if(localStorage.getItem(LS_MODE)==='pre')$('trMode').value='pre';}catch(e){}
 $('trMode').addEventListener('change',()=>{try{localStorage.setItem(LS_MODE,trainMode());}catch(e){}});
 const _DS_RENDER_LIMIT=200;
+// Статистика считается инкрементально: только по новым парам
+let _dsStat=null;
+function datasetStats(){const arr=state.dataset;
+if(!_dsStat||_dsStat.arr!==arr||_dsStat.n>arr.length)_dsStat={arr,n:0,sq:0,sa:0,chars:new Set()};
+const st=_dsStat;
+for(;st.n<arr.length;st.n++){const p=arr[st.n];st.sq+=p.q.length;st.sa+=p.a.length;
+for(const c of p.q)st.chars.add(c);for(const c of p.a)st.chars.add(c);}
+return st;}
 function renderDS(){const list=$('dsList');$('dsCount').textContent=state.dataset.length;
 if(!state.dataset.length){list.innerHTML='<div style="color:var(--txt3);font-size:13px;padding:20px;text-align:center">Нет данных. Добавьте пары выше.</div>';$('dsStats').innerHTML='';return;}
 const total=state.dataset.length;
@@ -623,21 +652,13 @@ list.appendChild(more);
 }
 list.appendChild(frag);
 
-const n=state.dataset.length;
-let sq=0,sa=0;
-const chars=new Set();
-for(let i=0;i<n;i++){
-const p=state.dataset[i];
-sq+=p.q.length;
-sa+=p.a.length;
-for(const c of p.q)chars.add(c);
-for(const c of p.a)chars.add(c);
-}
+const {n,sq,sa,chars}=datasetStats();
 $('dsStats').innerHTML=`<span>Пар: <b>${n}</b></span><span>Ср. вопрос: <b>${(sq/n).toFixed(1)}</b></span><span>Ср. ответ: <b>${(sa/n).toFixed(1)}</b></span><span>Символов: <b>${chars.size}</b></span>`;}
 $('dsList').onclick=e=>{
 const b=e.target.closest('.del');
 if(!b)return;
 state.dataset.splice(+b.dataset.i,1);
+_dsStat=null;
 saveDS();
 renderDS();
 };
@@ -750,7 +771,15 @@ let sum=0,c=0;
 for(let j=s;j<e;j++){const v=arr[j];if(Number.isFinite(v)){sum+=v;c++;}}
 out[i]=c?sum/c:NaN;}
 return out;}
-function drawChart(force){if(!force&&state.training&&$('trChartLive')&&!$('trChartLive').checked)return;if(!force&&state.training&&perfMode()==='hyper')return;const cv=$('lossChart'),ctx=cv.getContext('2d'),dpr=devicePixelRatio||1;
+let _chartFrame=0;
+const chartVisible=()=>!document.hidden&&$('tab-train').classList.contains('active');
+// Не больше одной перерисовки на кадр; скрытый график не рисуется
+function drawChart(force){
+if(!force&&state.training&&(!$('trChartLive').checked||perfMode()==='hyper'))return;
+if(_chartFrame||!chartVisible())return;
+_chartFrame=requestAnimationFrame(()=>{_chartFrame=0;if(chartVisible())paintChart();});}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)drawChart(true);});
+function paintChart(){const cv=$('lossChart'),ctx=cv.getContext('2d'),dpr=devicePixelRatio||1;
 if(!cv.clientWidth)return;
 const W0=Math.round(cv.clientWidth*dpr),H0=Math.round(230*dpr);
 if(cv.width!==W0)cv.width=W0;if(cv.height!==H0)cv.height=H0;
@@ -787,8 +816,8 @@ ctx.fillStyle='#6c8cff';ctx.fillText('— train ('+'Rust'+')',pad,H-8*dpr);
 ctx.fillStyle='#3ddc97';ctx.fillText(state.splitOn?'— val':'— eval',pad+110*dpr,H-8*dpr);
 if(hasGrad){ctx.fillStyle='#ffb347';ctx.fillText('— grad norm (справа своя шкала)',pad+180*dpr,H-8*dpr);}}
 $('btnRedrawChart').onclick=()=>drawChart(true);
-$('btnClearLog').onclick=()=>{$('log').innerHTML='';};
-$('btnSaveChart').onclick=()=>downloadBlob($('lossChart').toDataURL('image/png'),'loss_chart.png','image/png',true);
+$('btnClearLog').onclick=()=>{_logQueue=[];$('log').textContent='';};
+$('btnSaveChart').onclick=()=>(paintChart(),downloadBlob($('lossChart').toDataURL('image/png'),'loss_chart.png','image/png',true));
 let _resizeTmr=null;
 window.addEventListener('resize',()=>{clearTimeout(_resizeTmr);_resizeTmr=setTimeout(drawChart,150);});
 $('btnCheckGpu').onclick=async()=>{try{const info=await invoke('check_gpu');log('GPU найден: '+info,'ok');}catch(e){log('GPU недоступен: '+errText(e),'err');}};
@@ -824,9 +853,9 @@ try{downloadBlob(await invoke('save_model_json'),'fastsave_checkpoint.json','app
 catch(e){log('Ошибка сохранения весов: '+errText(e),'err');}};
 $('btnLoadModel').onclick=async()=>{
 if(state.training)return log('Дождитесь окончания обучения','err');
-if(window.__TAURI__&&window.__TAURI__.dialog){
 if(_busyOp)return log('Дождитесь завершения текущей операции','warn');
-_busyOp='loadModel';
+if(!takeInputFlag('fileModel')&&hasNativeDialog()){
+_busyOp='loadModel';let failed=false;
 try{
 const path=await window.__TAURI__.dialog.open({multiple:false,filters:[{name:'JSON',extensions:['json']}]});
 if(!path)return;
@@ -838,9 +867,10 @@ applyCfgToUI();resetGenOutput();setStatus('Обучена','ok');
 await persistCheckpoint();
 log('Веса загружены напрямую через Rust','ok');
 }catch(err){
-log('Ошибка загрузки весов: '+errText(err),'err');
+failed=true;log('Ошибка загрузки весов: '+errText(err),'err');
 setStatus(state.model?'Обучена':'Не обучена',state.model?'ok':'');
 }finally{_busyOp=null;}
+if(failed)fallbackToInput('fileModel');
 return;}
 $('fileModel').click();};
 
@@ -873,11 +903,9 @@ function setSplitLabels(){$('stEvalLbl').textContent=state.splitOn?'Val':'Eval';
 function resetStats(){['stLoss','stEval','stBest','stAcc','stPPL','stSpeed'].forEach(id=>$(id).textContent='—');
 $('stEpoch').textContent='0';$('stTime').textContent='0s';$('progFill').style.width='0%';}
 function resetHistory(){state.lossHist=[];state.evalHist=[];state.gradHist=[];chartReset();}
-let _rafChart=false;
-function throttledDraw(){const gap=({smooth:500,normal:200,hyper:1500})[perfMode()]||200,now=performance.now();
-if(now-run.lastDraw<gap||_rafChart)return;run.lastDraw=now;_rafChart=true;
-requestAnimationFrame(()=>{_rafChart=false;if($('trChartLive').checked&&$('tab-train').classList.contains('active'))drawChart(true);});}
-  
+function throttledDraw(){if(!$('trChartLive').checked||!chartVisible())return;
+const gap=({smooth:500,normal:200,hyper:1500})[perfMode()]||200,now=performance.now();
+if(now-run.lastDraw<gap)return;run.lastDraw=now;drawChart(true);}
 function onProgress(p){if(!p)return;
 if(!state.training){newRun();beginTrainingUI();}
 if(p.stage==='bpe'){setStatus(`BPE: ${p.step}/${p.totalSteps}…`,'busy');
@@ -1036,9 +1064,7 @@ T:m.cfg.T,ff:m.cfg.ff,seq:'mingru',norm:'rmsnorm',act:'relu2',head:'tied',train:
 split:state.splitOn?'train/val':'eval=all',persist:'IndexedDB+JSON',
 chat:{settings:true,persona:true,history:true,typing:'configurable',repPenalty:true,topP:true,eos:true}},null,2);}
 $('btnRefreshExport').onclick=updateExportInfo;
-await window.__TAURI__.event.listen('train-finished',e=>onFinished(e.payload));
-try{const info=await invoke('check_gpu');$('trUseGpu').checked=true;log('GPU активирован: '+info,'ok');}catch(_){}
-const s=await invoke('get_model_status');
+$('exQuant').addEventListener('change',updateExportInfo);
 $('btnExportModel').onclick=async()=>{if(!state.model)return log('Нет обученной модели','err');
 if(state.training)return log('Дождитесь окончания обучения','err');
 const btn=$('btnExportModel');btn.disabled=true;setStatus('Экспорт...','busy');
@@ -1338,6 +1364,7 @@ async function initRust(){
 if(!window.__TAURI__)throw new Error('Tauri API недоступен: запустите через Tauri (app.withGlobalTauri = true)');
 await window.__TAURI__.event.listen('train-progress',e=>onProgress(e.payload));
 await window.__TAURI__.event.listen('train-finished',e=>onFinished(e.payload));
+try{const info=await invoke('check_gpu');$('trUseGpu').checked=true;log('GPU активирован: '+info,'ok');}catch(_){}
 const s=await invoke('get_model_status');
 if(s&&(s.trained||s.training)){setModel(s);applyCfgToUI();restoreRustHistory(s.history);
 if(s.training){newRun();beginTrainingUI();if(s.paused){setPaused(true);setStatus('Пауза','busy');}else setStatus('Идёт обучение','busy');}
@@ -1361,7 +1388,7 @@ finally{if(root)root.inert=false;}
 (()=>{
 const g=id=>document.getElementById(id);
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x)e.textContent=x;return e;};
-const sub=document.querySelector('header .sub');sub.title=sub.textContent;sub.textContent='Создайте своего маленького чат-бота прямо в браузере';
+const sub=document.querySelector('header .sub');sub.title=sub.textContent;sub.textContent='Создайте своего маленького чат-бота локально на устройстве';
 ['1. Данные','2. Обучение','3. Проверка','4. Скачать чат'].forEach((t,i)=>g('tabs').children[i].textContent=t);
 const intro={data:'Бот учится на примерах «вопрос → ответ». Чем больше разных формулировок, тем лучше.',train:'Нажмите «Подобрать настройки», затем «Начать обучение». Все остальные параметры доступны в раскрывающихся блоках ниже.',gen:'Задайте боту вопрос и посмотрите, что он усвоил.',export:'Скачайте готового бота одним HTML-файлом. Он работает без интернета.'};
 for(const k in intro)g('tab-'+k).prepend(el('p','intro',intro[k]));
@@ -1396,7 +1423,7 @@ trValFrac:['Доля на проверку','Эти примеры не учас
 trPatience:['Терпение (Patience), проверок','Сколько проверок подряд без улучшения ждать до ранней остановки'],
 trContinue:['','Выключите, чтобы начать с нуля'],trEarly:['','Остановиться, когда качество перестало расти'],
 trAug:['','Менять формулировки во время обучения'],trSplit:['','Для маленького набора можно выключить'],
-trPerfMode:['','Щадящий — если страница подтормаживает'],
+trPerfMode:['','Щадящий — если приложение подтормаживает'],
 genTemp:['','Выше — разнообразнее, ниже — предсказуемее'],genTopP:['','Меньше — только самые вероятные слова'],
 genRep:['','Выше — меньше повторов'],genMax:['','Максимальная длина ответа'],
 genMode:['','Greedy — всегда один ответ, Sampling — разные, Beam — перебор вариантов'],genBeam:['','Только для режима Beam'],
@@ -1418,8 +1445,11 @@ let off=false;try{off=localStorage.getItem('omega_nohelp')==='1';}catch(e){}
 const paint=()=>{document.body.classList.toggle('nohelp',off);tg.textContent=off?'Показать подсказки':'Скрыть подсказки';};paint();
 tg.onclick=()=>{off=!off;try{localStorage.setItem('omega_nohelp',off?'1':'0');}catch(e){}paint();};
 let target='data';go.onclick=()=>g('tabs').querySelector('[data-tab="'+target+'"]').click();
+let rawSeen=null,rawLen=0;
 function update(){
-const n=state.dataset.length,chars=state.rawText.trim().length,pre=g('trMode').value==='pre',trained=!!state.model&&!state.training;
+if(document.hidden)return;
+if(state.rawText!==rawSeen){rawSeen=state.rawText;rawLen=rawSeen.trim().length;}
+const n=state.dataset.length,chars=rawLen,pre=g('trMode').value==='pre',trained=!!state.model&&!state.training;
 let a,b,btn;
 if(state.training){a='Идёт обучение';b='Дождитесь окончания. Можно поставить на паузу или остановить.';target='train';btn='Смотреть прогресс';}
 else if(pre?!chars:!n){a=pre?'Шаг 1: добавьте текст':'Шаг 1: добавьте примеры';b=pre?'Вставьте текст или загрузите .txt файл.':'Введите пары вручную или нажмите «Загрузить примеры».';target='data';btn='К данным';}
