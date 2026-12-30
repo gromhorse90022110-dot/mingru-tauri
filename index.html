@@ -1036,8 +1036,9 @@ T:m.cfg.T,ff:m.cfg.ff,seq:'mingru',norm:'rmsnorm',act:'relu2',head:'tied',train:
 split:state.splitOn?'train/val':'eval=all',persist:'IndexedDB+JSON',
 chat:{settings:true,persona:true,history:true,typing:'configurable',repPenalty:true,topP:true,eos:true}},null,2);}
 $('btnRefreshExport').onclick=updateExportInfo;
-$('exQuant').addEventListener('change',updateExportInfo);
-$('btnColReset').onclick=()=>{[['exColAcc','#6c8cff'],['exColBg','#0b0e14'],['exColPanel','#11151f'],['exColBot','#171c2a'],['exColUser','#5a6fd0'],['exColTxt','#e6e9f2']].forEach(([id,v])=>{$(id).value=v;});};
+await window.__TAURI__.event.listen('train-finished',e=>onFinished(e.payload));
+try{const info=await invoke('check_gpu');$('trUseGpu').checked=true;log('GPU активирован: '+info,'ok');}catch(_){}
+const s=await invoke('get_model_status');
 $('btnExportModel').onclick=async()=>{if(!state.model)return log('Нет обученной модели','err');
 if(state.training)return log('Дождитесь окончания обучения','err');
 const btn=$('btnExportModel');btn.disabled=true;setStatus('Экспорт...','busy');
