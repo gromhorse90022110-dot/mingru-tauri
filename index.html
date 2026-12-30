@@ -822,7 +822,28 @@ $('btnSaveModel').onclick=async()=>{if(state.training)return log('Дождите
 if(!state.model)return log('Нет обученной модели','err');
 try{downloadBlob(await invoke('save_model_json'),'fastsave_checkpoint.json','application/json');log('Веса сохранены в fastsave_checkpoint.json','ok');}
 catch(e){log('Ошибка сохранения весов: '+errText(e),'err');}};
-$('btnLoadModel').onclick=()=>{if(state.training)return log('Дождитесь окончания обучения','err');$('fileModel').click();};
+$('btnLoadModel').onclick=async()=>{
+if(state.training)return log('Дождитесь окончания обучения','err');
+if(window.__TAURI__&&window.__TAURI__.dialog){
+if(_busyOp)return log('Дождитесь завершения текущей операции','warn');
+_busyOp='loadModel';
+try{
+const path=await window.__TAURI__.dialog.open({multiple:false,filters:[{name:'JSON',extensions:['json']}]});
+if(!path)return;
+setStatus('Загрузка весов...','busy');
+const info=await invoke('load_model_file',{path});
+setModel(info);
+try{await refreshStatus();}catch(e){log('Не удалось получить словарь: '+errText(e),'warn');}
+applyCfgToUI();resetGenOutput();setStatus('Обучена','ok');
+await persistCheckpoint();
+log('Веса загружены напрямую через Rust','ok');
+}catch(err){
+log('Ошибка загрузки весов: '+errText(err),'err');
+setStatus(state.model?'Обучена':'Не обучена',state.model?'ok':'');
+}finally{_busyOp=null;}
+return;}
+$('fileModel').click();};
+
 $('fileModel').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
 if(_busyOp||state.training)return log('Дождитесь завершения текущей операции','warn');_busyOp='loadModel';
 try{setStatus('Загрузка весов...','busy');await loadCheckpoint(await f.text());await persistCheckpoint();log('Веса загружены из «'+f.name+'»','ok');}
