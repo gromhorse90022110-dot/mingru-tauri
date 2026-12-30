@@ -4,7 +4,7 @@ pub mod model;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,8 @@ use crate::model::{
 
 const NO_MODEL: &str = "Модель ещё не обучена и не загружена";
 const BUSY: &str = "Идёт обучение — сначала остановите его";
+/// Максимум точек в `history`; при превышении она прореживается вдвое.
+const HISTORY_LIMIT: usize = 2000;
 
 #[derive(Default)]
 pub struct AppState {
@@ -51,14 +53,40 @@ fn summary(s: &ModelState) -> Value {
     })
 }
 
+/// Добавляет точку, сохраняя равномерный шаг по всей истории.
+/// `index` — номер точки с начала обучения, `stride` — текущий шаг прореживания.
+/// Самая свежая точка всегда остаётся в конце, даже если не попадает в шаг.
+fn push_history(history: &mut Vec<Progress>, progress: Progress, index: usize, stride: &AtomicUsize) {
+    let step = stride.load(Ordering::Relaxed);
+    // Предыдущая точка была временным «хвостом» — заменяем её новой.
+    if index > 0 && (index - 1) % step != 0 {
+        history.pop();
+    }
+    history.push(progress);
+
+    if history.len() > HISTORY_LIMIT {
+        let mut position = 0usize;
+        history.retain(|_| {
+            let keep = position % 2 == 0;
+            position += 1;
+            keep
+        });
+        stride.store(step * 2, Ordering::Relaxed);
+    }
+}
+
 fn run_training(app: AppHandle, data: TrainData, params: TrainParams, prev: Option<ModelState>) {
     let state = app.state::<AppState>();
     let control = Arc::clone(&state.control);
 
+    let seen = AtomicUsize::new(0);
+    let stride = AtomicUsize::new(1);
+
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         model::train(&data, &params, prev.as_ref(), &control, |progress: Progress| {
             if progress.stage != "bpe" {
-                lock(&state.history).push(progress.clone());
+                let index = seen.fetch_add(1, Ordering::Relaxed);
+                push_history(&mut lock(&state.history), progress.clone(), index, &stride);
             }
             let _ = app.emit("train-progress", &progress);
         })
@@ -107,7 +135,12 @@ fn start_training(app: AppHandle, data: TrainData, params: TrainParams) -> Resul
     *lock(&state.control.freeze) = None;
     lock(&state.history).clear();
 
-    let prev = lock(&state.model_state).as_ref().map(snapshot);
+    // Копия весов и состояния оптимизатора нужна только для продолжения обучения.
+    let prev = if params.continue_training {
+        lock(&state.model_state).as_ref().map(snapshot)
+    } else {
+        None
+    };
 
     let worker_app = app.clone();
     std::thread::Builder::new()
