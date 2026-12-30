@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_fs::{FilePath, FsExt};
 
 use crate::model::{
     AutoConfig, EvalResult, ExportInfo, FreezeParams, GenParams, Generation, ModelState, Progress,
@@ -241,6 +242,60 @@ fn load_model_json(state: State<'_, AppState>, json_str: String) -> Result<Value
     Ok(info)
 }
 
+fn decode_cp1251(bytes: &[u8]) -> String {
+    const HIGH: [char; 128] = [
+        'Ђ','Ѓ','‚','ѓ','„','…','†','‡','€','‰','Љ','‹','Њ','Ќ','Ћ','Џ',
+        'ђ','‘','’','“','”','•','–','—','\u{0098}','™','љ','›','њ','ќ','ћ','џ',
+        '\u{00A0}','Ў','ў','Ј','¤','Ґ','¦','§','Ё','©','Є','«','¬','\u{00AD}','®','Ї',
+        '°','±','І','і','ґ','µ','¶','·','ё','№','є','»','ј','Ѕ','ѕ','ї',
+        'А','Б','В','Г','Д','Е','Ж','З','И','Й','К','Л','М','Н','О','П',
+        'Р','С','Т','У','Ф','Х','Ц','Ч','Ш','Щ','Ъ','Ы','Ь','Э','Ю','Я',
+        'а','б','в','г','д','е','ж','з','и','й','к','л','м','н','о','п',
+        'р','с','т','у','ф','х','ц','ч','ш','щ','ъ','ы','ь','э','ю','я',
+    ];
+    bytes
+        .iter()
+        .map(|&b| if b < 128 { b as char } else { HIGH[(b - 128) as usize] })
+        .collect()
+}
+
+#[tauri::command(async)]
+fn load_model_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: FilePath,
+) -> Result<Value, String> {
+    if state.training.load(Ordering::SeqCst) {
+        return Err(BUSY.to_string());
+    }
+    let json_str = app
+        .fs()
+        .read_to_string(path)
+        .map_err(|e| format!("Не удалось прочитать файл весов: {e}"))?;
+    let loaded = ModelState::from_json(&json_str)?;
+    let info = summary(&loaded);
+
+    let mut model_state = lock(&state.model_state);
+    if state.training.load(Ordering::SeqCst) {
+        return Err(BUSY.to_string());
+    }
+    *model_state = Some(loaded);
+    lock(&state.history).clear();
+    Ok(info)
+}
+
+#[tauri::command(async)]
+fn read_text_file(app: AppHandle, path: FilePath) -> Result<(String, bool), String> {
+    let bytes = app
+        .fs()
+        .read(path)
+        .map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok((text, false)),
+        Err(err) => Ok((decode_cp1251(err.as_bytes()), true)),
+    }
+}
+
 #[tauri::command(async)]
 fn get_model_status(state: State<'_, AppState>) -> Value {
     let mut status = match lock(&state.model_state).as_ref() {
@@ -334,6 +389,8 @@ fn save_file(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             start_training,
@@ -347,6 +404,8 @@ pub fn run() {
             get_export_payload,
             save_model_json,
             load_model_json,
+            load_model_file,
+            read_text_file,
             get_model_status,
             save_file,
             check_gpu,
@@ -354,3 +413,4 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("ошибка при запуске приложения Tauri");
 }
+
