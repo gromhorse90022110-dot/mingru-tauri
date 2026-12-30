@@ -873,9 +873,11 @@ function setSplitLabels(){$('stEvalLbl').textContent=state.splitOn?'Val':'Eval';
 function resetStats(){['stLoss','stEval','stBest','stAcc','stPPL','stSpeed'].forEach(id=>$(id).textContent='—');
 $('stEpoch').textContent='0';$('stTime').textContent='0s';$('progFill').style.width='0%';}
 function resetHistory(){state.lossHist=[];state.evalHist=[];state.gradHist=[];chartReset();}
+let _rafChart=false;
 function throttledDraw(){const gap=({smooth:500,normal:200,hyper:1500})[perfMode()]||200,now=performance.now();
-if(now-run.lastDraw<gap)return;run.lastDraw=now;
-if($('trChartLive').checked&&$('tab-train').classList.contains('active'))drawChart(true);}
+if(now-run.lastDraw<gap||_rafChart)return;run.lastDraw=now;_rafChart=true;
+requestAnimationFrame(()=>{_rafChart=false;if($('trChartLive').checked&&$('tab-train').classList.contains('active'))drawChart(true);});}
+  
 function onProgress(p){if(!p)return;
 if(!state.training){newRun();beginTrainingUI();}
 if(p.stage==='bpe'){setStatus(`BPE: ${p.step}/${p.totalSteps}…`,'busy');
