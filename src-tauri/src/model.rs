@@ -240,12 +240,13 @@ fn atb_acc(c: &mut [f32], a: &[f32], acols: usize, b: &[f32], bcols: usize) {
 }
 
 /// Логиты одного токена: hf (1×d) · embᵀ (d×V), параллельно по бандам словаря.
-fn vocab_logits(hf: &[f32], emb: &[f32], v: usize) -> Vec<f32> {
+fn vocab_logits_into(hf: &[f32], emb: &[f32], out: &mut [f32]) {
     const MIN_BAND: usize = 256;
-    let d = hf.len();
-    let mut out = vec![0.0; v];
+    // Ниже этого объёма пробуждение потоков дороже самого умножения (эвристика).
+    const PAR_MIN_MACS: usize = 1 << 16;
+    let (d, v) = (hf.len(), out.len());
     if v == 0 || d == 0 {
-        return out;
+        return;
     }
     assert!(emb.len() >= v * d);
     let band = v.div_ceil(rayon::current_num_threads() * 2).max(MIN_BAND);
@@ -272,12 +273,31 @@ fn vocab_logits(hf: &[f32], emb: &[f32], v: usize) -> Vec<f32> {
             );
         }
     };
-    if v * d < PAR_MIN_LEN {
-        run(0, &mut out);
+    if v * d < PAR_MIN_MACS {
+        run(0, out);
     } else {
         out.par_chunks_mut(band).enumerate().for_each(|(i, o)| run(i * band, o));
     }
-    out
+}
+
+/// out (n) = u (k) · w (k×n). Без аллокаций; внутренний цикл векторизуется в NEON.
+fn vec_mat(u: &[f32], w: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    assert!(w.len() >= u.len() * n);
+    out.fill(0.0);
+    for (&a, row) in u.iter().zip(w.chunks_exact(n)) {
+        for (o, &w) in out.iter_mut().zip(row) {
+            *o += a * w;
+        }
+    }
+}
+
+/// LayerNorm одной строки в готовый буфер.
+fn norm_into(x: &[f32], w: &[f32], out: &mut [f32]) {
+    let r = 1.0 / (dot(x, x) / x.len() as f32 + 1e-5).sqrt();
+    for ((o, x), w) in out.iter_mut().zip(x).zip(w) {
+        *o = x * r * w;
+    }
 }
 
 fn add_cols(out: &mut [f32], a: &[f32]) {
@@ -728,52 +748,81 @@ impl TransformerLM {
     }
 
     pub fn make_infer_cache(&self) -> InferCache {
-        InferCache { h: vec![0.0; self.cfg.l * self.cfg.d], pos: 0 }
+        InferCache { h: vec![0.0; self.cfg.l * self.cfg.d], pos: 0, sc: InferScratch::default() }
     }
 
     pub fn infer_token(&self, st: &mut InferCache, id: usize, want_logits: bool) -> Option<Vec<f32>> {
+        // Единственная аллокация на вызов после прогрева — возвращаемый вектор логитов.
+        self.infer_into(st, id, want_logits).then(|| std::mem::take(&mut st.sc.logits))
+    }
+
+    /// Шаг инференса на рабочих буферах кэша; логиты остаются в st.sc.logits.
+    fn infer_into(&self, st: &mut InferCache, id: usize, want_logits: bool) -> bool {
         let (d, ff) = (self.cfg.d, self.cfg.ff);
         let emb = &self.params[0];
-        let norm = |x: &[f32], w: &[f32]| -> Vec<f32> {
-            let r = 1.0 / (dot(x, x) / d as f32 + 1e-5).sqrt();
-            x.iter().zip(w).map(|(x, w)| x * r * w).collect()
-        };
-        let mut x = emb[id * d..(id + 1) * d].to_vec();
+        let InferCache { h, pos, sc } = st;
+        let InferScratch { x, u, g, ht, z, y, logits } = sc;
+        x.clear();
+        x.extend_from_slice(&emb[id * d..(id + 1) * d]);
+        u.resize(d, 0.0);
+        g.resize(d, 0.0);
+        ht.resize(d, 0.0);
+        z.resize(ff, 0.0);
+        y.resize(d, 0.0);
         for l in 0..self.cfg.l {
-            let u = norm(&x, self.p(l, LN1W));
-            let g = mm(&u, self.p(l, WZ), d, d);
-            let ht = mm(&u, self.p(l, WH), d, d);
+            norm_into(x, self.p(l, LN1W), u);
+            vec_mat(u, self.p(l, WZ), g);
+            vec_mat(u, self.p(l, WH), ht);
             let bz = self.p(l, BZ);
-            let h = &mut st.h[l * d..(l + 1) * d];
+            let h = &mut h[l * d..(l + 1) * d];
             for c in 0..d {
-                let z = sigmoid(g[c] + bz[c]);
-                h[c] = (1.0 - z) * h[c] + z * ht[c];
+                let gate = sigmoid(g[c] + bz[c]);
+                h[c] = (1.0 - gate) * h[c] + gate * ht[c];
                 x[c] += h[c];
             }
-            let u2 = norm(&x, self.p(l, LN2W));
-            let mut z = mm(&u2, self.p(l, W1), d, ff);
+            norm_into(x, self.p(l, LN2W), u);
+            vec_mat(u, self.p(l, W1), z);
             z.iter_mut().zip(self.p(l, B1)).for_each(|(z, b)| {
                 let r = *z + b;
                 *z = if r > 0.0 { r * r } else { 0.0 };
             });
-            let y = mm(&z, self.p(l, W2), ff, d);
-            for (j, b) in self.p(l, B2).iter().enumerate() {
-                x[j] += y[j] + b;
+            vec_mat(z, self.p(l, W2), y);
+            for ((x, y), b) in x.iter_mut().zip(y.iter()).zip(self.p(l, B2)) {
+                *x += y + b;
             }
         }
-        st.pos += 1;
-        if !want_logits {
-            return None;
+        *pos += 1;
+        if want_logits {
+            norm_into(x, self.lnfw(), u);
+            logits.resize(emb.len() / d, 0.0);
+            vocab_logits_into(u, emb, logits);
         }
-        let hf = norm(&x, self.lnfw());
-        Some(vocab_logits(&hf, emb, emb.len() / d))
+        want_logits
     }
 }
 
-#[derive(Clone)]
+/// Рабочие буферы infer_into; при клонировании кэша не копируются.
+#[derive(Default)]
+struct InferScratch {
+    x: Vec<f32>,
+    u: Vec<f32>,
+    g: Vec<f32>,
+    ht: Vec<f32>,
+    z: Vec<f32>,
+    y: Vec<f32>,
+    logits: Vec<f32>,
+}
+
 pub struct InferCache {
     h: Vec<f32>,
     pub pos: usize,
+    sc: InferScratch,
+}
+
+impl Clone for InferCache {
+    fn clone(&self) -> Self {
+        InferCache { h: self.h.clone(), pos: self.pos, sc: InferScratch::default() }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -1521,10 +1570,16 @@ pub fn train(
         .collect();
     let mut valid_counts = Vec::new();
     let mut max_seq = 0;
+    // Без BPE-dropout пулы не зависят от RNG и эпохи: строим один раз.
+    let cacheable = !is_pre && drop_p == 0.0;
+    let mut pool_cache: Vec<Pools> = Vec::new();
     for part in &parts {
         let pl = make_pools(part, aug, drop_p, &mut rng);
         valid_counts.push(pl.len());
         max_seq = pl.iter().flatten().map(|q| q.len().saturating_sub(1)).fold(max_seq, usize::max);
+        if cacheable {
+            pool_cache.push(pl);
+        }
     }
     if valid_counts.iter().sum::<usize>() == 0 {
         return Err("Нет валидных последовательностей".into());
@@ -1602,8 +1657,20 @@ pub fn train(
             if stopped() {
                 break;
             }
-            let pools = make_pools(part, aug, drop_p, &mut rng);
-            let mut seqs = sample_seqs(&pools, &mut rng);
+            let fresh;
+            let mut seqs: Vec<&[usize]> = if is_pre {
+                // По одному варианту на окно: берём ссылки без копирования.
+                part.iter().map(|&i| windows[i].as_slice()).collect()
+            } else {
+                let pools = match pool_cache.get(pi) {
+                    Some(cached) => cached,
+                    None => {
+                        fresh = make_pools(part, aug, drop_p, &mut rng);
+                        &fresh
+                    }
+                };
+                sample_seqs(pools, &mut rng)
+            };
             rng.shuffle(&mut seqs);
             for chunk in seqs.chunks(group) {
                 while ctl.pause.load(Ordering::Relaxed) && !stopped() {
@@ -1776,9 +1843,15 @@ fn mask_forbidden(l: &mut [f32]) {
     }
 }
 
-fn sorted_desc(v: &[f32]) -> Vec<usize> {
+/// Индексы k наибольших значений по убыванию; при равенстве раньше меньший индекс.
+fn top_k(v: &[f32], k: usize) -> Vec<usize> {
+    let order = |a: &usize, b: &usize| v[*b].total_cmp(&v[*a]).then(a.cmp(b));
     let mut idx: Vec<usize> = (0..v.len()).collect();
-    idx.sort_by(|&a, &b| v[b].total_cmp(&v[a]));
+    if k > 0 && k < idx.len() {
+        idx.select_nth_unstable_by(k - 1, order);
+    }
+    idx.truncate(k);
+    idx.sort_unstable_by(order);
     idx
 }
 
@@ -1793,10 +1866,22 @@ fn top_p_sample(logits: &[f32], temp: f32, top_p: f32, rng: &mut Rng) -> Option<
     if !sum.is_finite() || sum <= 0.0 {
         return None;
     }
-    let idx = sorted_desc(&sc);
-    let (mut acc, mut keep) = (0.0, 0);
-    for &i in &idx {
-        acc += ex[i] / sum;
+    // Сортируется только префикс (32, 64, 128…), пока не набрана масса top_p.
+    // Тай-брейк по индексу повторяет порядок стабильной сортировки.
+    let order = |a: &usize, b: &usize| sc[*b].total_cmp(&sc[*a]).then(a.cmp(b));
+    let mut idx: Vec<usize> = (0..sc.len()).collect();
+    let (mut acc, mut keep, mut sorted) = (0.0, 0, 0);
+    while keep < idx.len() {
+        if keep == sorted {
+            let rest = &mut idx[sorted..];
+            let take = sorted.max(32).min(rest.len());
+            if take < rest.len() {
+                rest.select_nth_unstable_by(take - 1, order);
+            }
+            rest[..take].sort_unstable_by(order);
+            sorted += take;
+        }
+        acc += ex[idx[keep]] / sum;
         keep += 1;
         if acc >= top_p as f64 {
             break;
@@ -1859,7 +1944,18 @@ struct Beam {
 }
 
 fn norm_score(b: &Beam) -> f32 {
-    b.score / (b.ids.len().max(1) as f32).powf(0.7)
+    len_norm(b.score, b.ids.len())
+}
+
+fn len_norm(score: f32, len: usize) -> f32 {
+    score / (len.max(1) as f32).powf(0.7)
+}
+
+/// Оставляет первый из лучших: то же, что стабильная сортировка по убыванию и взятие головы.
+fn keep_best(best: &mut Option<Beam>, b: Beam) {
+    if best.as_ref().map_or(true, |a| norm_score(&b).total_cmp(&norm_score(a)).is_gt()) {
+        *best = Some(b);
+    }
 }
 
 fn beam_search(m: &TransformerLM, prompt: &[usize], max_new: usize, width: usize) -> Vec<usize> {
@@ -1871,58 +1967,62 @@ fn beam_search(m: &TransformerLM, prompt: &[usize], max_new: usize, width: usize
         }
     }
     let mut beams = vec![Beam { ids: prompt.to_vec(), score: 0.0, cache, logits }];
-    let mut fin: Vec<Beam> = Vec::new();
+    let mut best: Option<Beam> = None;
     for s in 0..max_new {
         if beams.is_empty() {
             break;
         }
-        let mut cands: Vec<(usize, Beam)> = Vec::new();
-        let mut parents = Vec::new();
-        for bm in std::mem::take(&mut beams) {
+        // Кандидат — (родитель, токен, score); ids и кэш создаются только для выживших.
+        let mut cands: Vec<(usize, usize, f32)> = Vec::new();
+        let mut parents: Vec<Beam> = Vec::new();
+        for mut bm in std::mem::take(&mut beams) {
             if bm.cache.pos >= m.cfg.t {
-                fin.push(bm);
+                keep_best(&mut best, bm);
                 continue;
             }
-            let mut lp = bm.logits.clone();
-            clean_logits(&mut lp);
-            mask_forbidden(&mut lp);
+            let lp = &mut bm.logits;
+            clean_logits(lp);
+            mask_forbidden(lp);
             if s == 0 {
                 lp[EOS] = -1e30;
             }
             let mx = lp.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let lsm = lp.iter().map(|x| (x - mx).exp()).sum::<f32>().ln();
             lp.iter_mut().for_each(|x| *x = *x - mx - lsm);
-            for &v in sorted_desc(&lp).iter().take(width) {
-                let mut ids = bm.ids.clone();
-                ids.push(v);
-                let done = v == EOS || ids.len() >= m.cfg.t;
-                let nb = Beam { ids, score: bm.score + lp[v], cache: m.make_infer_cache(), logits: Vec::new() };
-                if done {
-                    fin.push(nb);
+            for v in top_k(lp, width) {
+                let score = bm.score + lp[v];
+                if v == EOS || bm.ids.len() + 1 >= m.cfg.t {
+                    let mut ids = bm.ids.clone();
+                    ids.push(v);
+                    keep_best(&mut best, Beam { ids, score, cache: m.make_infer_cache(), logits: Vec::new() });
                 } else {
-                    cands.push((parents.len(), nb));
+                    cands.push((parents.len(), v, score));
                 }
             }
-            parents.push(bm.cache);
+            parents.push(bm);
         }
-        cands.sort_by(|a, b| norm_score(&b.1).total_cmp(&norm_score(&a.1)));
+        cands.sort_by(|a, b| {
+            len_norm(b.2, parents[b.0].ids.len() + 1).total_cmp(&len_norm(a.2, parents[a.0].ids.len() + 1))
+        });
         cands.truncate(width);
-        beams = cands
-            .into_iter()
-            .map(|(par, mut nb)| {
-                if s + 1 < max_new {
-                    nb.cache = parents[par].clone();
-                    if let Some(&tok) = nb.ids.last() {
-                        nb.logits = m.infer_token(&mut nb.cache, tok, true).unwrap_or_default();
-                    }
-                }
-                nb
-            })
-            .collect();
+        for (par, tok, score) in cands {
+            let parent = &parents[par];
+            let mut ids = Vec::with_capacity(parent.ids.len() + 1);
+            ids.extend_from_slice(&parent.ids);
+            ids.push(tok);
+            let mut cache = parent.cache.clone();
+            let logits = if s + 1 < max_new {
+                m.infer_token(&mut cache, tok, true).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            beams.push(Beam { ids, score, cache, logits });
+        }
     }
-    fin.extend(beams);
-    fin.sort_by(|a, b| norm_score(b).total_cmp(&norm_score(a)));
-    fin.into_iter().next().map_or_else(|| prompt.to_vec(), |b| b.ids)
+    for b in beams {
+        keep_best(&mut best, b);
+    }
+    best.map_or_else(|| prompt.to_vec(), |b| b.ids)
 }
 
 pub fn generate(m: &TransformerLM, bpe: &Bpe, question: &str, params: &GenParams) -> Generation {
@@ -1952,19 +2052,17 @@ pub fn generate(m: &TransformerLM, bpe: &Bpe, question: &str, params: &GenParams
         }
         let mut seen = HashSet::new();
         let mut st = m.make_infer_cache();
-        let mut logits = Vec::new();
         for (i, &id) in prompt.iter().enumerate() {
-            if let Some(l) = m.infer_token(&mut st, id, i + 1 == p_len) {
-                logits = l;
-            }
+            m.infer_into(&mut st, id, i + 1 == p_len);
         }
         let mut ids = prompt;
+        ids.reserve(max_new);
         let (mut last, mut reps) = (None, 0);
         for s in 0..max_new {
             if st.pos >= m.cfg.t {
                 break;
             }
-            let Some(next) = pick_next(&mut logits, &g, &ids, &seen, &tri, s == 0, &mut rng) else { break };
+            let Some(next) = pick_next(&mut st.sc.logits, &g, &ids, &seen, &tri, s == 0, &mut rng) else { break };
             if next == EOS {
                 break;
             }
@@ -1982,7 +2080,7 @@ pub fn generate(m: &TransformerLM, bpe: &Bpe, question: &str, params: &GenParams
             if let [.., a, b, c] = ids[..] {
                 tri.entry((a, b)).or_default().insert(c);
             }
-            logits = m.infer_token(&mut st, next, true).unwrap_or_default();
+            m.infer_into(&mut st, next, true);
         }
         ids
     };
@@ -1994,23 +2092,60 @@ pub fn generate(m: &TransformerLM, bpe: &Bpe, question: &str, params: &GenParams
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// Значение символа base64; 255 — символ не из алфавита.
+const B64_REV: [u8; 256] = {
+    let mut t = [255u8; 256];
+    let mut i = 0;
+    while i < 64 {
+        t[B64[i] as usize] = i as u8;
+        i += 1;
+    }
+    t
+};
+
 fn b64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
-    for c in data.chunks(3) {
-        let n = c.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
-        for i in 0..4 {
-            out.push(if i <= c.len() { B64[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+    let mut out = vec![b'='; (data.len() + 2) / 3 * 4];
+    let sym = |n: u32, shift: u32| B64[(n >> shift & 63) as usize];
+    let full = data.chunks_exact(3);
+    let rem = full.remainder();
+    for (c, o) in full.zip(out.chunks_exact_mut(4)) {
+        let n = (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32;
+        o.copy_from_slice(&[sym(n, 18), sym(n, 12), sym(n, 6), sym(n, 0)]);
+    }
+    if !rem.is_empty() {
+        let n = (rem[0] as u32) << 16 | (rem.get(1).copied().unwrap_or(0) as u32) << 8;
+        let at = out.len() - 4;
+        out[at] = sym(n, 18);
+        out[at + 1] = sym(n, 12);
+        if rem.len() == 2 {
+            out[at + 2] = sym(n, 6);
         }
     }
-    out
+    String::from_utf8(out).expect("алфавит base64 — ASCII")
 }
 
 fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let s = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 4 * 3 + 3);
+    // Быстрый путь: целые четвёрки без '=' и мусора.
+    let mut done = 0;
+    for c in s.chunks_exact(4) {
+        let [a, b, c, d] = [c[0], c[1], c[2], c[3]].map(|x| B64_REV[x as usize]);
+        if (a | b | c | d) >= 64 {
+            break;
+        }
+        let n = (a as u32) << 18 | (b as u32) << 12 | (c as u32) << 6 | d as u32;
+        out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]);
+        done += 4;
+    }
+    // Хвост (и всё после первого особого символа) — посимвольно, '=' пропускается.
     let (mut acc, mut bits) = (0u32, 0);
-    for b in s.bytes().filter(|&b| b != b'=') {
-        let v = B64.iter().position(|&x| x == b).ok_or("Битый base64")? as u32;
-        acc = (acc << 6 | v) & 0xFF_FFFF;
+    for &b in s[done..].iter().filter(|&&b| b != b'=') {
+        let v = B64_REV[b as usize];
+        if v == 255 {
+            return Err("Битый base64".into());
+        }
+        acc = (acc << 6 | v as u32) & 0xFF_FFFF;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
@@ -2021,7 +2156,12 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 }
 
 fn f32_b64(a: &[f32]) -> String {
-    b64_encode(&a.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+    if cfg!(target_endian = "little") {
+        // Байты f32 уже в нужном порядке: промежуточная копия не нужна.
+        b64_encode(bytemuck::cast_slice(a))
+    } else {
+        b64_encode(&a.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+    }
 }
 
 fn b64_f32(s: &str) -> Result<Vec<f32>, String> {
