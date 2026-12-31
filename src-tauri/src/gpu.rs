@@ -820,12 +820,9 @@ const SUMSQ: &str = r#"
 @group(0) @binding(3) var<storage, read> INFO: array<vec2<f32>>;
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
   var s = vec4<f32>(0.0); var bad = vec4<f32>(0.0);
-  // Каждый поток читает непрерывный участок: это дружелюбно к кэшу UCHE.
-  let parts = nw.x * 64u;
-  let chunk = (u.a + parts - 1u) / parts;
-  let start = g.x * chunk;
-  let stop = min(start + chunk, u.a);
-  for (var i = start; i < stop; i = i + 1u) {
+  // Страйдовый проход: поток g.x берёт каждый step-й элемент.
+  let step = nw.x * 64u;
+  for (var i = g.x; i < u.a; i += step) {
     if (INFO[i >> 6u].y != 0.0) { continue; }
     let v = G[i];
     let ok = fin4(v);
