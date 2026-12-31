@@ -25,8 +25,6 @@ const LION_B1: f32 = 0.9;
 const LION_B2: f32 = 0.99;
 /// Число частичных сумм ‖g‖² = число потоков SUMSQ (кратно 64).
 const PARTS: u32 = 2048;
-/// Наибольшая ширина строки (в элементах T) для однопоточного RMSNorm.
-const LN_SMALL: usize = 32;
 /// Выравнивание тензора в плоском буфере, слов: 1 КиБ = одна workgroup из 64 vec4,
 /// поэтому каждая группа Lion целиком принадлежит одному тензору.
 const CHUNK: usize = 256;
@@ -112,10 +110,8 @@ var<workgroup> tileB: array<vec4<f32>, 128>; // [16 k][8 × vec4 по столб
   let zero = vec4<f32>(0.0);
   for (var k0 = 0u; k0 < K; k0 = k0 + 16u) {
     workgroupBarrier();
-    // Хвост по K: грузим и перемножаем только занятые четвёрки.
-    let kn = min(K - k0, 16u);
-    let kend = (kn + 3u) & ~3u;
     if (fast) {
+      let kn = min(K - k0, 16u);
       let kLast = kn - 1u;
       let pa = m0 * u.f + k0 * u.g;
       let pb = k0 * u.h + n0 * u.d;
@@ -128,7 +124,7 @@ var<workgroup> tileB: array<vec4<f32>, 128>; // [16 k][8 × vec4 по столб
         }
       } else {
         // e = [16 k][8 четвёрок строк]
-        for (var e = li; e < kend * 8u; e = e + 64u) {
+        for (var e = li; e < 128u; e = e + 64u) {
           let k = e >> 3u; let q = e & 7u;
           let x = A[(pa >> 2u) + min(k, kLast) * (u.g >> 2u) + min(q, mLast >> 2u)];
           let v = select(zero, x, k < kn);
@@ -136,7 +132,7 @@ var<workgroup> tileB: array<vec4<f32>, 128>; // [16 k][8 × vec4 по столб
         }
       }
       if (modeB == 1u) {
-        for (var e = li; e < kend * 8u; e = e + 64u) {
+        for (var e = li; e < 128u; e = e + 64u) {
           let k = e >> 3u;
           let v = B[(pb >> 2u) + min(k, kLast) * (u.h >> 2u) + min(e & 7u, nLast >> 2u)];
           tileB[e] = select(zero, v, k < kn);
@@ -163,9 +159,7 @@ var<workgroup> tileB: array<vec4<f32>, 128>; // [16 k][8 × vec4 по столб
       }
     }
     workgroupBarrier();
-    // Потоки, чей блок 4×4 целиком за краем матрицы, не считают.
-    let kstop = select(0u, kend, m0 + row < M && n0 + col < N);
-    for (var k = 0u; k < kstop; k = k + 4u) {
+    for (var k = 0u; k < 16u; k = k + 4u) {
       let bt = k * 8u + lid.x;
       let b0 = tileB[bt];
       let b1 = tileB[bt + 8u];
@@ -363,26 +357,26 @@ var<workgroup> sh: array<f32, 64>;
 
 // градиент веса RMSNorm (накопление)
 const LN_GW: &str = r#"
-@group(0) @binding(1) var<storage, read> DY: array<T>;
-@group(0) @binding(2) var<storage, read> X: array<T>;
+@group(0) @binding(1) var<storage, read> DY: array<f32>;
+@group(0) @binding(2) var<storage, read> X: array<f32>;
 @group(0) @binding(3) var<storage, read> R: array<f32>;
-@group(0) @binding(4) var<storage, read_write> G: array<T>;
-var<workgroup> sh: array<T, 64>;
+@group(0) @binding(4) var<storage, read_write> G: array<f32>;
+var<workgroup> sh: array<f32, 64>;
 @compute @workgroup_size(64) fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
   @builtin(num_workgroups) nw: vec3<u32>,
 ) {
-  let j0 = (wg.x + wg.y * nw.x) * 8u; let n = u.b / WD; if (j0 >= n) { return; }
+  let j0 = (wg.x + wg.y * nw.x) * 8u; if (j0 >= u.b) { return; }
   let l = lid.x; let c = l & 7u; let j = j0 + c;
-  var s = T(0.0);
-  if (j < n) {
-    for (var i = l >> 3u; i < u.a; i += 8u) { let at = i * n + j; s += DY[at] * X[at] * R[i]; }
+  var s = 0.0;
+  if (j < u.b) {
+    for (var i = l >> 3u; i < u.a; i += 8u) { let at = i * u.b + j; s += DY[at] * X[at] * R[i]; }
   }
   sh[l] = s;
   workgroupBarrier();
-  if (l < 8u && j < n) {
-    var t = T(0.0);
+  if (l < 8u && j < u.b) {
+    var t = 0.0;
     for (var k = l; k < 64u; k += 8u) { t += sh[k]; }
     G[j] += t;
   }
@@ -438,30 +432,30 @@ var<workgroup> sh: array<f32, 64>;
 "#;
 
 const LN_GW_TOP: &str = r#"
-@group(0) @binding(1) var<storage, read> DY: array<T>;
-@group(0) @binding(2) var<storage, read> X: array<T>;
+@group(0) @binding(1) var<storage, read> DY: array<f32>;
+@group(0) @binding(2) var<storage, read> X: array<f32>;
 @group(0) @binding(3) var<storage, read> R: array<f32>;
 @group(0) @binding(4) var<storage, read> MI: array<u32>;
-@group(0) @binding(5) var<storage, read_write> G: array<T>;
-var<workgroup> sh: array<T, 64>;
+@group(0) @binding(5) var<storage, read_write> G: array<f32>;
+var<workgroup> sh: array<f32, 64>;
 @compute @workgroup_size(64) fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
   @builtin(num_workgroups) nw: vec3<u32>,
 ) {
-  let j0 = (wg.x + wg.y * nw.x) * 8u; let n = u.b / WD; if (j0 >= n) { return; }
+  let j0 = (wg.x + wg.y * nw.x) * 8u; if (j0 >= u.b) { return; }
   let l = lid.x; let c = l & 7u; let j = j0 + c;
-  var s = T(0.0);
-  if (j < n) {
+  var s = 0.0;
+  if (j < u.b) {
     for (var i = l >> 3u; i < u.a; i += 8u) {
       let q = MI[i];
-      if (q != 0xffffffffu) { s += DY[q * n + j] * X[i * n + j] * R[i]; }
+      if (q != 0xffffffffu) { s += DY[q * u.b + j] * X[i * u.b + j] * R[i]; }
     }
   }
   sh[l] = s;
   workgroupBarrier();
-  if (l < 8u && j < n) {
-    var t = T(0.0);
+  if (l < 8u && j < u.b) {
+    var t = 0.0;
     for (var k = l; k < 64u; k += 8u) { t += sh[k]; }
     G[j] += t;
   }
@@ -470,24 +464,24 @@ var<workgroup> sh: array<T, 64>;
 
 // G[j] += Σ_i A[i,j]
 const COL_SUM: &str = r#"
-@group(0) @binding(1) var<storage, read> A: array<T>;
-@group(0) @binding(2) var<storage, read_write> G: array<T>;
-var<workgroup> sh: array<T, 64>;
+@group(0) @binding(1) var<storage, read> A: array<f32>;
+@group(0) @binding(2) var<storage, read_write> G: array<f32>;
+var<workgroup> sh: array<f32, 64>;
 @compute @workgroup_size(64) fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
   @builtin(num_workgroups) nw: vec3<u32>,
 ) {
-  let j0 = (wg.x + wg.y * nw.x) * 8u; let n = u.b / WD; if (j0 >= n) { return; }
+  let j0 = (wg.x + wg.y * nw.x) * 8u; if (j0 >= u.b) { return; }
   let l = lid.x; let c = l & 7u; let j = j0 + c;
-  var s = T(0.0);
-  if (j < n) {
-    for (var i = l >> 3u; i < u.a; i += 8u) { s += A[i * n + j]; }
+  var s = 0.0;
+  if (j < u.b) {
+    for (var i = l >> 3u; i < u.a; i += 8u) { s += A[i * u.b + j]; }
   }
   sh[l] = s;
   workgroupBarrier();
-  if (l < 8u && j < n) {
-    var t = T(0.0);
+  if (l < 8u && j < u.b) {
+    var t = 0.0;
     for (var k = l; k < 64u; k += 8u) { t += sh[k]; }
     G[j] += t;
   }
@@ -502,10 +496,9 @@ const GRU_FWD: &str = r#"
 @group(0) @binding(3) var<storage, read> BZ: array<T>;
 @group(0) @binding(4) var<storage, read> SEQ: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read_write> H: array<T>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-  let n = u.b / WD; let id = g.x + g.y * nw.x * 64u; if (id >= n * u.a) { return; }
-  let c = id % n;
-  let sq = SEQ[id / n];
+@compute @workgroup_size(32) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  let n = u.b / WD; let c = g.x; if (c >= n || g.y >= u.a) { return; }
+  let sq = SEQ[g.y];
   var h = T(0.0);
   let bz = BZ[c];
   for (var t = 0u; t < sq.y; t = t + 1u) {
@@ -526,10 +519,9 @@ const GRU_BWD: &str = r#"
 @group(0) @binding(6) var<storage, read> SEQ: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read_write> DG: array<T>;
 @group(0) @binding(8) var<storage, read_write> DHT: array<T>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-  let n = u.b / WD; let id = g.x + g.y * nw.x * 64u; if (id >= n * u.a) { return; }
-  let c = id % n;
-  let sq = SEQ[id / n];
+@compute @workgroup_size(32) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  let n = u.b / WD; let c = g.x; if (c >= n || g.y >= u.a) { return; }
+  let sq = SEQ[g.y];
   var delta = T(0.0); var zn = T(0.0);
   let bz = BZ[c];
   for (var k = 0u; k < sq.y; k = k + 1u) {
@@ -820,12 +812,8 @@ const SUMSQ: &str = r#"
 @group(0) @binding(3) var<storage, read> INFO: array<vec2<f32>>;
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
   var s = vec4<f32>(0.0); var bad = vec4<f32>(0.0);
-  // Каждый поток читает непрерывный участок: это дружелюбно к кэшу UCHE.
-  let parts = nw.x * 64u;
-  let chunk = (u.a + parts - 1u) / parts;
-  let start = g.x * chunk;
-  let stop = min(start + chunk, u.a);
-  for (var i = start; i < stop; i = i + 1u) {
+  let step = nw.x * 64u;
+  for (var i = g.x; i < u.a; i = i + step) {
     if (INFO[i >> 6u].y != 0.0) { continue; }
     let v = G[i];
     let ok = fin4(v);
@@ -907,67 +895,6 @@ const EMA: &str = r#"
   let i = g.x + g.y * nw.x * 64u; if (i >= u.a) { return; }
   if (SC[2] < 0.5 || REJ[0] != 0u) { return; }
   E[i] += u.x * (P[i] - E[i]);
-}
-"#;
-
-// RMSNorm для узких строк (не больше LN_SMALL элементов T): поток на строку,
-// без барьеров и холостых потоков. Привязки совпадают с широкими вариантами.
-const LN_FWD_SMALL: &str = r#"
-@group(0) @binding(1) var<storage, read> X: array<T>;
-@group(0) @binding(2) var<storage, read> W: array<T>;
-@group(0) @binding(3) var<storage, read_write> R: array<f32>;
-@group(0) @binding(4) var<storage, read_write> O: array<T>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-  let n = g.x + g.y * nw.x * 64u; if (n >= u.a) { return; }
-  let d = u.b / WD; let o = n * d;
-  var s = 0.0;
-  for (var j = 0u; j < d; j += 1u) { let x = X[o + j]; s += hsum(x * x); }
-  let r = 1.0 / sqrt(s / f32(u.b) + 1e-5);
-  R[n] = r;
-  for (var j = 0u; j < d; j += 1u) { O[o + j] = X[o + j] * r * W[j]; }
-}
-"#;
-
-const LN_BWD_SMALL: &str = r#"
-@group(0) @binding(1) var<storage, read> DY: array<T>;
-@group(0) @binding(2) var<storage, read> X: array<T>;
-@group(0) @binding(3) var<storage, read> W: array<T>;
-@group(0) @binding(4) var<storage, read> R: array<f32>;
-@group(0) @binding(5) var<storage, read_write> O: array<T>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-  let n = g.x + g.y * nw.x * 64u; if (n >= u.a) { return; }
-  let d = u.b / WD; let o = n * d;
-  var s = 0.0;
-  for (var j = 0u; j < d; j += 1u) { s += hsum(DY[o + j] * W[j] * X[o + j]); }
-  let r = R[n]; let k = r * r * r / f32(u.b) * s;
-  for (var j = 0u; j < d; j += 1u) {
-    var v = r * DY[o + j] * W[j] - k * X[o + j];
-    if (u.c == 1u) { v += O[o + j]; }
-    O[o + j] = v;
-  }
-}
-"#;
-
-const LN_BWD_TOP_SMALL: &str = r#"
-@group(0) @binding(1) var<storage, read> DY: array<T>;
-@group(0) @binding(2) var<storage, read> X: array<T>;
-@group(0) @binding(3) var<storage, read> W: array<T>;
-@group(0) @binding(4) var<storage, read> R: array<f32>;
-@group(0) @binding(5) var<storage, read> MI: array<u32>;
-@group(0) @binding(6) var<storage, read_write> O: array<T>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-  let n = g.x + g.y * nw.x * 64u; if (n >= u.a) { return; }
-  let d = u.b / WD; let o = n * d;
-  let q = MI[n];
-  // Строка без mask: градиент нулевой.
-  if (q == 0xffffffffu) {
-    for (var j = 0u; j < d; j += 1u) { O[o + j] = T(0.0); }
-    return;
-  }
-  var s = 0.0;
-  for (var j = 0u; j < d; j += 1u) { s += hsum(DY[q * d + j] * W[j] * X[o + j]); }
-  let r = R[n]; let k = r * r * r / f32(u.b) * s;
-  for (var j = 0u; j < d; j += 1u) { O[o + j] = r * DY[q * d + j] * W[j] - k * X[o + j]; }
 }
 "#;
 
@@ -1199,35 +1126,12 @@ impl Kernel {
     }
 }
 
-/// Некриптографический хеш (как FxHash): ключи внутренние, а поиск идёт на каждый dispatch.
-#[derive(Default)]
-struct FxHasher(u64);
-
-impl std::hash::Hasher for FxHasher {
-    fn finish(&self) -> u64 {
-        self.0.rotate_left(26)
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(b as u64);
-        }
-    }
-    fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    fn write_usize(&mut self, v: usize) {
-        self.write_u64(v as u64);
-    }
-}
-
-type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
-
-type Kernels = HashMap<&'static str, Kernel, FxBuild>;
+type Kernels = HashMap<&'static str, Kernel>;
 
 /// Ключ: имя шейдера и адреса привязанных буферов. Кэш очищается при любой
 /// замене или перемещении буферов, иначе по старому адресу нашлась бы чужая группа.
 const MAX_BUFS: usize = 8;
-type BindCache = HashMap<(&'static str, [(usize, u64, u64); MAX_BUFS]), wgpu::BindGroup, FxBuild>;
+type BindCache = HashMap<(&'static str, [(usize, u64, u64); MAX_BUFS]), wgpu::BindGroup>;
 
 /// Привязка: весь буфер (offset = size = 0) или его участок в байтах.
 #[derive(Copy, Clone)]
@@ -1293,7 +1197,6 @@ impl<'a> Recorder<'a> {
         let mut offset = 0u32;
         // Все dispatch'и шага — в одном compute pass.
         let mut pass = enc.begin_compute_pass(&Default::default());
-        let mut current = "";
         for Op { name, bufs, groups } in &self.ops {
                 let kernel = &kernels[name];
                 let key = (
@@ -1324,10 +1227,7 @@ impl<'a> Recorder<'a> {
                         entries: &entries,
                     })
                 });
-                if current != *name {
-                    pass.set_pipeline(&kernel.pipeline);
-                    current = *name;
-                }
+                pass.set_pipeline(&kernel.pipeline);
                 pass.set_bind_group(0, &*bind, &[offset]);
                 pass.dispatch_workgroups(groups.0, groups.1, 1);
                 offset += self.stride as u32;
@@ -1567,8 +1467,6 @@ pub struct GpuTrainer {
     gemm_tile: usize,
     /// Ширина T в построчных шейдерах: 4, если d и ff кратны 4, иначе 1.
     w: usize,
-    /// Строки d достаточно узкие для однопоточного RMSNorm.
-    ln_small: bool,
     scratch: Scratch,
     uniform_data: Vec<u8>,
     op_count: usize,
@@ -1642,19 +1540,12 @@ impl GpuTrainer {
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let gemm_tile = 32;
         let w = if cfg.d % 4 == 0 && cfg.ff % 4 == 0 { 4 } else { 1 };
-        let ln_small = cfg.d / w <= LN_SMALL;
         // GEMM и LOSS собираются из общего тела и вариантной части.
         let gemms = GEMMS.map(|(name, c, scale)| (name, format!("{GEMM}{c}{scale}")));
         let loss = format!("{LOSS}{}", if cfg.v % 4 == 0 { LOSS_VEC4 } else { LOSS_SCALAR });
         let kernels: Kernels = SHADERS
             .iter()
             .copied()
-            .map(|(name, body)| match name {
-                "ln_fwd" if ln_small => (name, LN_FWD_SMALL),
-                "ln_bwd" if ln_small => (name, LN_BWD_SMALL),
-                "ln_bwd_top" if ln_small => (name, LN_BWD_TOP_SMALL),
-                _ => (name, body),
-            })
             .chain(gemms.iter().map(|(name, body)| (*name, body.as_str())))
             .chain([("loss", loss.as_str())])
             .map(|(name, body)| {
@@ -1706,7 +1597,6 @@ impl GpuTrainer {
             kernels,
             gemm_tile,
             w,
-            ln_small,
             scratch: Scratch::default(),
             uniform_data: Vec::new(),
             op_count: 0,
@@ -1726,7 +1616,7 @@ impl GpuTrainer {
             total,
             ws: None,
             micro_pool: Vec::new(),
-            bind_cache: BindCache::default(),
+            bind_cache: HashMap::new(),
             anchor: 0,
             state,
             scalars,
@@ -1930,7 +1820,7 @@ impl GpuTrainer {
         let par = move |i: usize| tensors[i].slot(params);
         let emb = par(0);
         let last = par(self.tensors.len() - 1);
-        let rows_groups = if self.ln_small { linear(r) } else { per_item(r) };
+        let rows_groups = per_item(r);
         let w = self.w;
         // Число vec4 в буфере из n элементов.
         let v4 = |n: usize| n.div_ceil(4);
@@ -1949,7 +1839,7 @@ impl GpuTrainer {
             run!("ln_fwd", uab(r, d), [x, par(id[LN1W]), &s.r1, &s.ln1o], rows_groups);
             self.gemm(rec, (r, d, d), &s.ln1o, (d, 1), par(id[WZ]), (d, 1), &s.g, false);
             self.gemm(rec, (r, d, d), &s.ln1o, (d, 1), par(id[WH]), (d, 1), &s.ht, false);
-            run!("gru_fwd", uab(mb.seqs, d), [&s.g, &s.ht, par(id[BZ]), &bufs.seq, &s.h], linear(d / w * mb.seqs));
+            run!("gru_fwd", uab(mb.seqs, d), [&s.g, &s.ht, par(id[BZ]), &bufs.seq, &s.h], grid(d / w, mb.seqs));
             if drop {
                 let u = U { a: v4(r * d) as u32, b: seed, c: 2 * l as u32, x: drop_p, ..Default::default() };
                 run!("drop_res", u, [x, &s.h, &s.m1, &s.xa], linear(v4(r * d)));
@@ -2015,7 +1905,7 @@ impl GpuTrainer {
         let top_i = self.tensors.len() - 1;
         let emb = par(0);
         let top = &ws.x[ws.layers.len()];
-        let rows_groups = if self.ln_small { linear(r) } else { per_item(r) };
+        let rows_groups = per_item(r);
         let w = self.w;
         let v4 = |n: usize| n.div_ceil(4);
         let drop = drop_p > 0.0;
@@ -2046,7 +1936,7 @@ impl GpuTrainer {
             run!("ln_bwd_top", uab(r, d), [&ws.t1m, top, par(top_i), &ws.rf, &bufs.m_inv, &ws.dx], rows_groups);
         }
         if train(top_i) {
-            run!("ln_gw_top", uab(r, d), [&ws.t1m, top, &ws.rf, &bufs.m_inv, grad(top_i)], per_item(d.div_ceil(8 * w)));
+            run!("ln_gw_top", uab(r, d), [&ws.t1m, top, &ws.rf, &bufs.m_inv, grad(top_i)], per_item(d.div_ceil(8)));
         }
 
         for (l, s) in ws.layers.iter().enumerate().rev() {
@@ -2071,7 +1961,7 @@ impl GpuTrainer {
                 self.gemm(rec, (ff, r, d), &s.a, (1, ff), masked, (d, 1), grad(id[W2]), true);
             }
             if train(id[B2]) {
-                run!("col_sum", uab(r, d), [masked, grad(id[B2])], per_item(d.div_ceil(8 * w)));
+                run!("col_sum", uab(r, d), [masked, grad(id[B2])], per_item(d.div_ceil(8)));
             }
             if !(need_gru || [W1, B1, LN2W].iter().any(|&k| train(id[k]))) {
                 break;
@@ -2087,7 +1977,7 @@ impl GpuTrainer {
                 self.gemm(rec, (d, r, ff), &s.ln2o, (1, d), &ws.dz, (ff, 1), grad(id[W1]), true);
             }
             if train(id[B1]) {
-                run!("col_sum", uab(r, ff), [&ws.dz, grad(id[B1])], per_item(ff.div_ceil(8 * w)));
+                run!("col_sum", uab(r, ff), [&ws.dz, grad(id[B1])], per_item(ff.div_ceil(8)));
             }
             if !(need_gru || train(id[LN2W])) {
                 break;
@@ -2097,7 +1987,7 @@ impl GpuTrainer {
                 run!("ln_bwd", acc, [&ws.t2, &s.xa, par(id[LN2W]), &s.r2, &ws.dx], rows_groups);
             }
             if train(id[LN2W]) {
-                run!("ln_gw", uab(r, d), [&ws.t2, &s.xa, &s.r2, grad(id[LN2W])], per_item(d.div_ceil(8 * w)));
+                run!("ln_gw", uab(r, d), [&ws.t2, &s.xa, &s.r2, grad(id[LN2W])], per_item(d.div_ceil(8)));
             }
 
             if !need_gru {
@@ -2111,7 +2001,7 @@ impl GpuTrainer {
             };
             run!("gru_bwd", uab(mb.seqs, d),
                 [masked, &s.g, &s.ht, par(id[BZ]), &s.h, &bufs.seq, &ws.dg, &ws.dht],
-                linear(d / w * mb.seqs));
+                grid(d / w, mb.seqs));
             if lower || train(id[LN1W]) {
                 self.gemm(rec, (r, d, d), &ws.dg, (d, 1), par(id[WZ]), (1, d), &ws.t2, false);
                 self.gemm(rec, (r, d, d), &ws.dht, (d, 1), par(id[WH]), (1, d), &ws.t2, true);
@@ -2123,13 +2013,13 @@ impl GpuTrainer {
                 self.gemm(rec, (d, r, d), &s.ln1o, (1, d), &ws.dht, (d, 1), grad(id[WH]), true);
             }
             if train(id[BZ]) {
-                run!("col_sum", uab(r, d), [&ws.dg, grad(id[BZ])], per_item(d.div_ceil(8 * w)));
+                run!("col_sum", uab(r, d), [&ws.dg, grad(id[BZ])], per_item(d.div_ceil(8)));
             }
             if lower {
                 run!("ln_bwd", acc, [&ws.t2, &ws.x[l], par(id[LN1W]), &s.r1, &ws.dx], rows_groups);
             }
             if train(id[LN1W]) {
-                run!("ln_gw", uab(r, d), [&ws.t2, &ws.x[l], &s.r1, grad(id[LN1W])], per_item(d.div_ceil(8 * w)));
+                run!("ln_gw", uab(r, d), [&ws.t2, &ws.x[l], &s.r1, grad(id[LN1W])], per_item(d.div_ceil(8)));
             }
         }
 
