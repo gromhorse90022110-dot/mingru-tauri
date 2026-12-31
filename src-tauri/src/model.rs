@@ -143,8 +143,49 @@ pub struct ForwardCache {
     pub logits: Vec<f32>,
 }
 
+/// Скалярное произведение с 16 независимыми аккумуляторами: такой цикл векторизуется,
+/// тогда как последовательное сложение f32 компилятор переставлять не вправе.
+#[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    let n = a.len().min(b.len());
+    let (ca, cb) = (a[..n].chunks_exact(16), b[..n].chunks_exact(16));
+    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    let mut acc = [0.0f32; 16];
+    for (a, b) in ca.zip(cb) {
+        for i in 0..16 {
+            acc[i] += a[i] * b[i];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
+}
+
+/// Сумма f(x) по срезу на 16 дорожках (векторизуется).
+#[inline(always)]
+fn lane_sum(x: &[f32], f: impl Fn(f32) -> f32) -> f32 {
+    let chunks = x.chunks_exact(16);
+    let tail: f32 = chunks.remainder().iter().map(|&v| f(v)).sum();
+    let mut acc = [0.0f32; 16];
+    for c in chunks {
+        for i in 0..16 {
+            acc[i] += f(c[i]);
+        }
+    }
+    acc.iter().sum::<f32>() + tail
+}
+
+/// Максимум по срезу из конечных чисел.
+#[inline]
+fn lane_max(x: &[f32]) -> f32 {
+    let max = |a: f32, b: f32| if b > a { b } else { a };
+    let chunks = x.chunks_exact(16);
+    let tail = chunks.remainder().iter().copied().fold(f32::NEG_INFINITY, max);
+    let mut acc = [f32::NEG_INFINITY; 16];
+    for c in chunks {
+        for i in 0..16 {
+            acc[i] = max(acc[i], c[i]);
+        }
+    }
+    acc.iter().copied().fold(tail, max)
 }
 
 /// Минимум строк C, при котором умножение делится между потоками rayon.
@@ -239,43 +280,26 @@ fn atb_acc(c: &mut [f32], a: &[f32], acols: usize, b: &[f32], bcols: usize) {
     gemm(acols, rows, bcols, a, 1, acols, b, bcols, 1, 1.0, c);
 }
 
-/// Логиты одного токена: hf (1×d) · embᵀ (d×V), параллельно по бандам словаря.
+/// Логиты одного токена: hf (1×d) · embᵀ (d×V).
+/// Прямые скалярные произведения: GEMM с одной строкой тратит время на упаковку и неполное микроядро.
 fn vocab_logits_into(hf: &[f32], emb: &[f32], out: &mut [f32]) {
     const MIN_BAND: usize = 256;
     // Ниже этого объёма пробуждение потоков дороже самого умножения (эвристика).
-    const PAR_MIN_MACS: usize = 1 << 16;
+    const PAR_MIN_MACS: usize = 1 << 19;
     let (d, v) = (hf.len(), out.len());
     if v == 0 || d == 0 {
         return;
     }
     assert!(emb.len() >= v * d);
-    let band = v.div_ceil(rayon::current_num_threads() * 2).max(MIN_BAND);
     let run = |first: usize, o: &mut [f32]| {
-        let n = o.len();
-        let rows = &emb[first * d..(first + n) * d];
-        // SAFETY: hf содержит d элементов, rows — n×d, o — n.
-        unsafe {
-            matrixmultiply::sgemm(
-                1,
-                d,
-                n,
-                1.0,
-                hf.as_ptr(),
-                d as isize,
-                1,
-                rows.as_ptr(),
-                1,
-                d as isize,
-                0.0,
-                o.as_mut_ptr(),
-                n as isize,
-                1,
-            );
+        for (o, row) in o.iter_mut().zip(emb[first * d..].chunks_exact(d)) {
+            *o = dot(hf, row);
         }
     };
     if v * d < PAR_MIN_MACS {
         run(0, out);
     } else {
+        let band = v.div_ceil(rayon::current_num_threads() * 2).max(MIN_BAND);
         out.par_chunks_mut(band).enumerate().for_each(|(i, o)| run(i * band, o));
     }
 }
@@ -285,7 +309,17 @@ fn vec_mat(u: &[f32], w: &[f32], out: &mut [f32]) {
     let n = out.len();
     assert!(w.len() >= u.len() * n);
     out.fill(0.0);
-    for (&a, row) in u.iter().zip(w.chunks_exact(n)) {
+    // По 4 строки за проход: вчетверо меньше чтений и записей out, порядок сложения прежний.
+    for (a, block) in u.chunks_exact(4).zip(w[..u.len() * n].chunks_exact(4 * n)) {
+        let (r0, rest) = block.split_at(n);
+        let (r1, rest) = rest.split_at(n);
+        let (r2, r3) = rest.split_at(n);
+        let (r1, r2, r3) = (&r1[..n], &r2[..n], &r3[..n]);
+        for j in 0..n {
+            out[j] = out[j] + a[0] * r0[j] + a[1] * r1[j] + a[2] * r2[j] + a[3] * r3[j];
+        }
+    }
+    for (&a, row) in u.iter().zip(w.chunks_exact(n)).skip(u.len() / 4 * 4) {
         for (o, &w) in out.iter_mut().zip(row) {
             *o += a * w;
         }
@@ -361,8 +395,15 @@ fn ln_bwd(dy: &[f32], x: &[f32], w: &[f32], rs: &[f32], gw: &mut [f32]) -> Vec<f
         let n = out.len();
         let (dy, x, w, r) = (&dy[i * d..i * d + n], &x[i * d..i * d + n], &w[..n], rs[i]);
         let r3 = r * r * r / d as f32;
-        let mut s2 = 0.0f32;
-        for j in 0..n {
+        let mut acc = [0.0f32; 16];
+        let full = n / 16 * 16;
+        for ((dy, w), x) in dy.chunks_exact(16).zip(w.chunks_exact(16)).zip(x.chunks_exact(16)) {
+            for j in 0..16 {
+                acc[j] += dy[j] * w[j] * x[j];
+            }
+        }
+        let mut s2: f32 = acc.iter().sum();
+        for j in full..n {
             s2 += dy[j] * w[j] * x[j];
         }
         for j in 0..n {
@@ -402,18 +443,25 @@ fn starts(lens: &[usize]) -> Vec<usize> {
     }).collect()
 }
 
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
 /// e^x для x, ограниченного [-16, 16]: x = k·ln2 + r, полином 4-й степени по r.
 /// Без ветвлений и вызовов libm, поэтому цикл векторизуется в NEON. NaN сохраняется.
 #[inline(always)]
 fn fast_exp(x: f32) -> f32 {
+    exp_poly(x.clamp(-16.0, 16.0))
+}
+
+/// e^x для x ≤ 0 (softmax): широкий диапазон, чтобы хвост распределения не завышался.
+#[inline(always)]
+fn exp_neg(x: f32) -> f32 {
+    exp_poly(x.max(-87.0))
+}
+
+/// Ядро приближения; x должен лежать в [-87, 16].
+#[inline(always)]
+fn exp_poly(x: f32) -> f32 {
     // ln2 разбит на две части, чтобы не терять точность при приведении диапазона.
     const LN2_HI: f32 = 0.693359375;
     const LN2_LO: f32 = -2.121_944_4e-4;
-    let x = x.clamp(-16.0, 16.0);
     let k = (x * std::f32::consts::LOG2_E + 0.5).floor();
     let r = x - k * LN2_HI - k * LN2_LO;
     let p = 1.0 + r * (9.999667086e-01 + r * (5.000302593e-01 + r * (1.678771049e-01 + r * 4.151351879e-02)));
@@ -644,16 +692,15 @@ impl TransformerLM {
         let v = self.cfg.v;
         let mut dl = vec![0.0f32; c.logits.len()];
         let row_loss = |((out, lg), &i): ((&mut [f32], &[f32]), &usize)| -> Option<f32> {
-            if lg.iter().any(|x| !x.is_finite()) {
+            if !lg.iter().fold(true, |ok, x| ok & x.is_finite()) {
                 return None;
             }
-            let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let (mut sm, mut sum) = (0.0f32, 0.0f32);
+            let mx = lane_max(lg);
             for (o, &x) in out.iter_mut().zip(lg) {
-                *o = (x - mx).exp();
-                sm += *o;
-                sum += x - mx;
+                *o = exp_neg(x - mx);
             }
+            let sm = lane_sum(out, |e| e);
+            let sum = lane_sum(lg, |x| x - mx);
             if !sm.is_finite() || sm <= 0.0 {
                 out.fill(0.0);
                 return None;
@@ -776,7 +823,7 @@ impl TransformerLM {
             let bz = self.p(l, BZ);
             let h = &mut h[l * d..(l + 1) * d];
             for c in 0..d {
-                let gate = sigmoid(g[c] + bz[c]);
+                let gate = fast_sigmoid(g[c] + bz[c]);
                 h[c] = (1.0 - gate) * h[c] + gate * ht[c];
                 x[c] += h[c];
             }
@@ -1043,9 +1090,10 @@ pub struct EvalResult {
 }
 
 fn batch_stats(m: &TransformerLM, bt: &Batch) -> (f32, usize, usize) {
+    init_pool();
     let c = m.forward(bt, None);
-    let (mut loss, mut cor) = (0.0f32, 0usize);
-    for (lg, &i) in c.logits.chunks(m.cfg.v).zip(&c.m_idx) {
+    let v = m.cfg.v;
+    let row = |(lg, &i): (&[f32], &usize)| -> (f32, bool) {
         let (mut mx, mut bi) = (f32::NEG_INFINITY, 0);
         for (v, &x) in lg.iter().enumerate() {
             if x.is_finite() && x > mx {
@@ -1053,11 +1101,21 @@ fn batch_stats(m: &TransformerLM, bt: &Batch) -> (f32, usize, usize) {
                 bi = v;
             }
         }
-        let sum: f32 = lg.iter().filter(|x| x.is_finite()).map(|x| (x - mx).exp()).sum();
+        let sum = lane_sum(lg, |x| if x.is_finite() { exp_neg(x - mx) } else { 0.0 });
         let t = bt.targets[i];
         let tl = if lg[t].is_finite() { lg[t] } else { f32::NEG_INFINITY };
-        loss += -(tl - mx - sum.ln());
-        cor += (bi == t) as usize;
+        (-(tl - mx - sum.ln()), bi == t)
+    };
+    // Строки считаются параллельно, а складываются по порядку.
+    let rows: Vec<(f32, bool)> = if c.logits.len() < PAR_MIN_LEN {
+        c.logits.chunks(v).zip(c.m_idx.iter()).map(row).collect()
+    } else {
+        c.logits.par_chunks(v).zip(c.m_idx.par_iter()).map(row).collect()
+    };
+    let (mut loss, mut cor) = (0.0f32, 0usize);
+    for (l, hit) in rows {
+        loss += l;
+        cor += hit as usize;
     }
     let n = c.m_idx.len();
     (if n > 0 { loss / n as f32 } else { f32::NAN }, cor, n)
@@ -1248,7 +1306,19 @@ fn sanitize(grads: &mut Params, frozen: &[bool], max_norm: f32, valid: usize) ->
             continue;
         }
         total += g.len();
-        for x in g.iter_mut() {
+        let mut acc = [0.0f64; 8];
+        let mut nans = [0u32; 8];
+        let mut chunks = g.chunks_exact_mut(8);
+        for c in &mut chunks {
+            for i in 0..8 {
+                let ok = c[i].is_finite();
+                let x = if ok { c[i] } else { 0.0 };
+                c[i] = x;
+                acc[i] += x as f64 * x as f64;
+                nans[i] += !ok as u32;
+            }
+        }
+        for x in chunks.into_remainder() {
             if x.is_finite() {
                 sq += (*x as f64).powi(2);
             } else {
@@ -1256,6 +1326,8 @@ fn sanitize(grads: &mut Params, frozen: &[bool], max_norm: f32, valid: usize) ->
                 *x = 0.0;
             }
         }
+        sq += acc.iter().sum::<f64>();
+        bad += nans.iter().map(|&n| n as usize).sum::<usize>();
     }
     let v = valid.max(1) as f32;
     let norm = sq.sqrt() as f32 / v;
@@ -1959,6 +2031,7 @@ fn keep_best(best: &mut Option<Beam>, b: Beam) {
 }
 
 fn beam_search(m: &TransformerLM, prompt: &[usize], max_new: usize, width: usize) -> Vec<usize> {
+    init_pool();
     let mut cache = m.make_infer_cache();
     let mut logits = Vec::new();
     for (i, &id) in prompt.iter().enumerate() {
@@ -2005,7 +2078,7 @@ fn beam_search(m: &TransformerLM, prompt: &[usize], max_new: usize, width: usize
             len_norm(b.2, parents[b.0].ids.len() + 1).total_cmp(&len_norm(a.2, parents[a.0].ids.len() + 1))
         });
         cands.truncate(width);
-        for (par, tok, score) in cands {
+        let expand = |(par, tok, score): (usize, usize, f32)| {
             let parent = &parents[par];
             let mut ids = Vec::with_capacity(parent.ids.len() + 1);
             ids.extend_from_slice(&parent.ids);
@@ -2016,8 +2089,14 @@ fn beam_search(m: &TransformerLM, prompt: &[usize], max_new: usize, width: usize
             } else {
                 Vec::new()
             };
-            beams.push(Beam { ids, score, cache, logits });
-        }
+            Beam { ids, score, cache, logits }
+        };
+        // Лучи независимы: считаются параллельно, порядок результата сохраняется.
+        beams = if cands.len() > 1 {
+            cands.into_par_iter().map(expand).collect()
+        } else {
+            cands.into_iter().map(expand).collect()
+        };
     }
     for b in beams {
         keep_best(&mut best, b);
