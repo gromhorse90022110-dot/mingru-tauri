@@ -23,7 +23,8 @@ const B2: usize = 8;
 const NO_DECAY: [&str; 7] = ["ln1w", "ln2w", "lnfw", "bz", "b1", "b2", "tokEmb"];
 const LION_B1: f32 = 0.9;
 const LION_B2: f32 = 0.99;
-const PARTS: u32 = 256;
+/// Число частичных сумм ‖g‖² = число потоков SUMSQ (кратно 64).
+const PARTS: u32 = 2048;
 /// Выравнивание тензора в плоском буфере, слов: 1 КиБ = одна workgroup из 64 vec4,
 /// поэтому каждая группа Lion целиком принадлежит одному тензору.
 const CHUNK: usize = 256;
@@ -93,50 +94,56 @@ var<workgroup> tileB: array<vec4<f32>, 128>; // [16 k][8 × vec4 по столб
   var acc1 = vec4<f32>(0.0);
   var acc2 = vec4<f32>(0.0);
   var acc3 = vec4<f32>(0.0);
-  // Тайл целиком внутри матриц по строкам и столбцам: проверки нужны только для K.
-  let full = m0 + 32u <= M && n0 + 32u <= N;
   // Векторная загрузка: 1 — vec4 идёт вдоль строки тайла, 2 — вдоль другой оси
   // (транспонируем 4×4 при записи в тайл), 0 — поэлементно.
   var modeA = 0u;
   if (u.g == 1u && (u.f & 3u) == 0u) { modeA = 1u; } else if (u.f == 1u && (u.g & 3u) == 0u) { modeA = 2u; }
   var modeB = 0u;
   if (u.d == 1u && (u.h & 3u) == 0u) { modeB = 1u; } else if (u.h == 1u && (u.d & 3u) == 0u) { modeB = 2u; }
+  // Векторный путь работает и на неполных тайлах. Строки и столбцы за краем матрицы
+  // прижимаются к последней допустимой четвёрке (их результат не записывается),
+  // а элементы с k >= K обнуляются. Шаг строки всегда не меньше её длины,
+  // поэтому чтение целого vec4 не выходит за пределы буфера.
+  let fast = modeA != 0u && modeB != 0u;
+  let mLast = M - 1u - m0; let nLast = N - 1u - n0;
+  let iota = vec4<u32>(0u, 1u, 2u, 3u);
+  let zero = vec4<f32>(0.0);
   for (var k0 = 0u; k0 < K; k0 = k0 + 16u) {
     workgroupBarrier();
-    if (full && k0 + 16u <= K) {
+    if (fast) {
+      let kn = min(K - k0, 16u);
+      let kLast = kn - 1u;
       let pa = m0 * u.f + k0 * u.g;
       let pb = k0 * u.h + n0 * u.d;
       // tileA: 128 vec4 = [32 строки][4], tileB: 128 vec4 = [16 k][8].
       if (modeA == 1u) {
         for (var e = li; e < 128u; e = e + 64u) {
-          tileA[e] = A[(pa >> 2u) + (e >> 2u) * (u.f >> 2u) + (e & 3u)];
+          let j = e & 3u;
+          let v = A[(pa >> 2u) + min(e >> 2u, mLast) * (u.f >> 2u) + min(j, kLast >> 2u)];
+          tileA[e] = select(zero, v, vec4<u32>(j * 4u) + iota < vec4<u32>(kn));
         }
-      } else if (modeA == 2u) {
+      } else {
         // e = [16 k][8 четвёрок строк]
         for (var e = li; e < 128u; e = e + 64u) {
           let k = e >> 3u; let q = e & 7u;
-          let v = A[(pa >> 2u) + k * (u.g >> 2u) + q];
+          let x = A[(pa >> 2u) + min(k, kLast) * (u.g >> 2u) + min(q, mLast >> 2u)];
+          let v = select(zero, x, k < kn);
           for (var j = 0u; j < 4u; j = j + 1u) { tileA[(q * 4u + j) * 4u + (k >> 2u)][k & 3u] = v[j]; }
-        }
-      } else {
-        for (var e = li; e < 512u; e = e + 64u) {
-          tileA[e >> 2u][e & 3u] = loadA(pa + (e >> 4u) * u.f + (e & 15u) * u.g);
         }
       }
       if (modeB == 1u) {
         for (var e = li; e < 128u; e = e + 64u) {
-          tileB[e] = B[(pb >> 2u) + (e >> 3u) * (u.h >> 2u) + (e & 7u)];
+          let k = e >> 3u;
+          let v = B[(pb >> 2u) + min(k, kLast) * (u.h >> 2u) + min(e & 7u, nLast >> 2u)];
+          tileB[e] = select(zero, v, k < kn);
         }
-      } else if (modeB == 2u) {
+      } else {
         // e = [32 столбца][4 четвёрки k]
         for (var e = li; e < 128u; e = e + 64u) {
           let c = e >> 2u; let q = e & 3u;
-          let v = B[(pb >> 2u) + c * (u.d >> 2u) + q];
+          let x = B[(pb >> 2u) + min(c, nLast) * (u.d >> 2u) + min(q, kLast >> 2u)];
+          let v = select(zero, x, vec4<u32>(q * 4u) + iota < vec4<u32>(kn));
           for (var j = 0u; j < 4u; j = j + 1u) { tileB[(q * 4u + j) * 8u + (c >> 2u)][c & 3u] = v[j]; }
-        }
-      } else {
-        for (var e = li; e < 512u; e = e + 64u) {
-          tileB[e >> 2u][e & 3u] = loadB(pb + (e >> 5u) * u.h + (e & 31u) * u.d);
         }
       }
     } else {
@@ -749,13 +756,26 @@ const LOSS_SUM: &str = r#"
 @group(0) @binding(1) var<storage, read> LS: array<vec2<f32>>;
 @group(0) @binding(2) var<storage, read_write> INV: array<f32>;
 @group(0) @binding(3) var<storage, read_write> ST: array<f32>;
-@compute @workgroup_size(1) fn main() {
-  var s = 0.0; var c = 0.0;
-  for (var i = 0u; i < u.b; i = i + 1u) { s += LS[i].x; c += LS[i].y; }
+var<workgroup> sh: array<vec2<f32>, 64>;
+@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) l: u32) {
+  var s = vec2<f32>(0.0);
+  for (var i = l; i < u.b; i += 64u) { s += LS[i]; }
+  sh[l] = s;
+  workgroupBarrier();
+  if (l < 8u) {
+    var t = sh[l * 8u];
+    for (var i = 1u; i < 8u; i += 1u) { t += sh[l * 8u + i]; }
+    sh[l * 8u] = t;
+  }
+  workgroupBarrier();
+  if (l != 0u) { return; }
+  var t = sh[0];
+  for (var i = 8u; i < 64u; i += 8u) { t += sh[i]; }
+  let c = t.y;
   var inv = 1.0;
   if (c > 0.0) {
     inv = 1.0 / c;
-    if (fin(s)) { ST[0] += s * inv; ST[1] += 1.0; }
+    if (fin(t.x)) { ST[0] += t.x * inv; ST[1] += 1.0; }
   }
   INV[0] = inv;
 }
@@ -790,9 +810,10 @@ const SUMSQ: &str = r#"
 @group(0) @binding(1) var<storage, read_write> G: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> P: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read> INFO: array<vec2<f32>>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
   var s = vec4<f32>(0.0); var bad = vec4<f32>(0.0);
-  for (var i = g.x; i < u.a; i = i + 256u) {
+  let step = nw.x * 64u;
+  for (var i = g.x; i < u.a; i = i + step) {
     if (INFO[i >> 6u].y != 0.0) { continue; }
     let v = G[i];
     let ok = fin4(v);
@@ -807,10 +828,22 @@ const SUMSQ: &str = r#"
 const SQ_ADD: &str = r#"
 @group(0) @binding(1) var<storage, read> P: array<vec2<f32>>;
 @group(0) @binding(2) var<storage, read_write> ST: array<f32>;
-@compute @workgroup_size(1) fn main() {
+var<workgroup> sh: array<vec2<f32>, 64>;
+@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) l: u32) {
   var s = vec2<f32>(0.0);
-  for (var i = 0u; i < u.a; i = i + 1u) { s += P[i]; }
-  ST[2] += s.x; ST[3] += s.y;
+  for (var i = l; i < u.a; i += 64u) { s += P[i]; }
+  sh[l] = s;
+  workgroupBarrier();
+  if (l < 8u) {
+    var t = sh[l * 8u];
+    for (var i = 1u; i < 8u; i += 1u) { t += sh[l * 8u + i]; }
+    sh[l * 8u] = t;
+  }
+  workgroupBarrier();
+  if (l != 0u) { return; }
+  var t = sh[0];
+  for (var i = 8u; i < 64u; i += 8u) { t += sh[i]; }
+  ST[2] += t.x; ST[3] += t.y;
 }
 "#;
 
